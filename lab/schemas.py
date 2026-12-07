@@ -44,7 +44,10 @@ TOOL_ARGS: dict[str, dict[str, Any]] = {
     "enter_research": _args(),
     "list_episodes": _args(optional={"n": _INT, "query": _LINE}),
     "read_episode": _args({"id": _NAME}),
-    "read_hypothesis": _args(),
+    "read_hypothesis": _args(optional={"id": _NAME}),
+    "list_hypotheses": _args(
+        optional={"cycle": _INT, "status": {"enum": ["open", "testing", "killed", "closed"]}}
+    ),
     "list_files": _args(optional={"path": _NAME}),
     "read_file": _args({"path": _NAME}),
     "write_file": _args({"path": _NAME, "content": {"type": "string", "maxLength": 4000}}),
@@ -53,10 +56,44 @@ TOOL_ARGS: dict[str, dict[str, Any]] = {
     "web_search": _args({"query": _LINE}),
     "write_hypothesis": _args({"claim": _LINE, "why": _LINE, "falsify": _LINE}),
     "prefetch_data": _args({"source": {"enum": sorted(ALLOWLIST)}}, {"split": _NAME, "n": _INT}),
+    "queue_candidates": _args(
+        {
+            "candidates": {
+                "type": "array",
+                "items": _args({"hypothesis_id": _NAME, "pack_hash": _NAME}),
+                "minItems": 0,
+                "maxItems": 16,
+            }
+        }
+    ),
     "enter_train": _args(),
     "job_status": _args(),
     "cancel_job": _args(),
     "enter_eval": _args(),
+    # Extra inspection and sandbox tools from lab/tools_extra.py.
+    "run_python": _args(
+        {"path": _NAME},
+        {"args": {"type": "array", "items": _LINE, "minItems": 0, "maxItems": 16}, "timeout_s": _NUM},
+    ),
+    "write_and_run": _args(
+        {"path": _NAME, "content": {"type": "string", "maxLength": 4000}},
+        {"args": {"type": "array", "items": _LINE, "minItems": 0, "maxItems": 16}, "timeout_s": _NUM},
+    ),
+    "grep_files": _args({"pattern": _LINE}, {"path": _NAME, "max_hits": _INT}),
+    "list_models": _args(),
+    "inspect_model": _args({"model_dir": _NAME}),
+    "read_checkpoint_meta": _args({"path": _NAME}),
+    "read_train_log": _args(optional={"job_id": _NAME, "tail": _INT}),
+    "read_trace": _args(optional={"cycle": _INT, "n": _INT, "kind": {"enum": ["chain", "llm", "tool"]}}),
+    "data_stats": _args({"source": _LINE}),
+    "list_packs": _args(optional={"n": _INT}),
+    "read_pack": _args({"pack_hash": _NAME}),
+    "diff_packs": _args({"a": _NAME, "b": _NAME}),
+    "list_jobs": _args(optional={"n": _INT}),
+    "read_skill": _args({"name": _NAME}),
+    "list_skills": _args(),
+    "read_episode_metrics": _args(optional={"n": _INT}),
+    "sandbox_usage": _args(),
 }
 
 LAB_CONFIG_KEYS = ("lr", "steps", "hidden", "layers", "heads", "seq_len", "batch")
