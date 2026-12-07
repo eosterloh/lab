@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 import json
 import sys
 
 from lab.data_cache import ALLOWLIST, DEFAULT_MIX
 from lab.parse import parse_tool_call
 from lab.policy import lab_pack
+from lab.schemas import structured_enabled, tool_call_schema
 from lab.tracing import LLM, Tracer
 from lab.types import MEMORY_TOOLS, PHASE_TOOLS, Phase
 
@@ -64,8 +65,12 @@ class InferPolicy:
         max_error_streak: int = 3,
         max_reads_per_cycle: int = 4,
         tracer: Tracer | None = None,
+        structured: bool | None = None,
     ) -> None:
         self.engine = engine
+        # Only infer engines that know json_schema (they ship generate_json) get one.
+        wanted = structured_enabled() if structured is None else structured
+        self.structured = wanted and hasattr(engine, "generate_json")
         self.max_new_tokens = max_new_tokens
         self.parse_retries = parse_retries
         self.max_hyp_writes_per_cycle = max_hyp_writes_per_cycle
@@ -74,6 +79,8 @@ class InferPolicy:
         self.tracer = tracer or Tracer(None)
         self.log_path = log_path
         self._last: dict[str, Any] | None = None
+        self._last_retried = False
+        self._last_cut_short = False
         self._parse_fails = 0
         self._hyp_writes: dict[int, int] = {}
         self._reads: dict[int, int] = {}
@@ -97,7 +104,7 @@ class InferPolicy:
                 )
             return want, want_args
         prompt = self._prompt(obs)
-        raw = self._generate(prompt, "policy.act", obs)
+        raw = self._generate(prompt, "policy.act", obs, PHASE_TOOLS[Phase(obs["phase"])])
         parsed = parse_tool_call(raw)
         if parsed is None:
             self._parse_fails += 1
@@ -106,10 +113,11 @@ class InferPolicy:
                 name, args = self._fallback(obs)
                 print(f"[policy] parse_fallback {name}", flush=True)
                 return name, args
-            return "write_note", {
-                "kind": "parse_error",
-                "text": "last output was not JSON; next turn emit only {\"tool\":...,\"args\":...}",
-            }
+            if self._last_cut_short:
+                text = "last reply ran past the token budget twice; next turn keep the reply short"
+            else:
+                text = "last output was not JSON; next turn emit only {\"tool\":...,\"args\":...}"
+            return "write_note", {"kind": "parse_error", "text": text}
         self._parse_fails = 0
         name, args = parsed
         phase = Phase(obs["phase"])
@@ -161,24 +169,53 @@ class InferPolicy:
         )
 
     def _generate(
-        self, prompt: str, label: str, obs: dict[str, Any], **meta: Any
+        self,
+        prompt: str,
+        label: str,
+        obs: dict[str, Any],
+        tools: Iterable[str],
+        **meta: Any,
     ) -> str:
-        meta = {"cycle": obs.get("cycle"), "phase": obs.get("phase"), **meta}
+        meta = {
+            "cycle": obs.get("cycle"),
+            "phase": obs.get("phase"),
+            "structured": self.structured,
+            **meta,
+        }
+        extra: dict[str, Any] = {}
+        if self.structured:
+            extra["json_schema"] = tool_call_schema(tools, obs)
         with self.tracer.span(label, kind=LLM, inputs=prompt, metadata=meta) as span:
-            raw = self.engine.generate(
-                prompt,
-                max_new_tokens=self.max_new_tokens,
-                enable_thinking=False,
-            )
-            parsed = parse_tool_call(raw)
+            raw = self._decode(prompt, self.max_new_tokens, extra)
+            retried = cut_short = self._cut_short()
+            if cut_short:
+                # The budget wrote the tail of this reply, so its last values are
+                # not the model's (lr 0, steps 3). Ask once more with twice the room.
+                raw = self._decode(prompt, 2 * self.max_new_tokens, extra)
+                cut_short = self._cut_short()
+            parsed = None if cut_short else parse_tool_call(raw)
             span.set(
                 outputs=raw,
                 parsed_tool=parsed[0] if parsed else None,
                 prompt_chars=len(prompt),
                 completion_chars=len(raw),
+                retried=retried,
+                cut_short=cut_short,
             )
         self._log(prompt, raw)
+        self._last_retried, self._last_cut_short = retried, cut_short
+        if cut_short:
+            print(f"[policy] {label} cut short again at {2 * self.max_new_tokens} tokens; turn failed", flush=True)
+            return ""
         return raw
+
+    def _decode(self, prompt: str, max_new_tokens: int, extra: dict[str, Any]) -> str:
+        return self.engine.generate(prompt, max_new_tokens=max_new_tokens, enable_thinking=False, **extra)
+
+    def _cut_short(self) -> bool:
+        """Whether infer had to write the end of the last schema reply to fit the budget."""
+        stats = getattr(self.engine, "last_json_stats", None) if self.structured else None
+        return isinstance(stats, dict) and bool(stats.get("forced"))
 
     def _nudge(
         self, obs: dict[str, Any], instruction: str, *, want: str
@@ -189,7 +226,7 @@ class InferPolicy:
         design, so the fallback is only a last resort.
         """
         prompt = f"{self._prompt(obs)}IMPORTANT: {instruction}\n"
-        raw = self._generate(prompt, "policy.nudge", obs, want=want)
+        raw = self._generate(prompt, "policy.nudge", obs, [want], want=want)
         parsed = parse_tool_call(raw)
         if parsed is not None and parsed[0] == want:
             print(f"[policy] nudge produced {want}", flush=True)
