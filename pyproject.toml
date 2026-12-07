@@ -1,7 +1,7 @@
 [project]
 name = "lab"
-version = "0.2.0"
-description = "Eval → Research → Train harness for local model experiments."
+version = "0.3.0"
+description = "Lean RSI research harness: research -> train -> evaluate -> research."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
@@ -10,7 +10,6 @@ dependencies = []
 dev = ["pytest"]
 train = ["torch"]
 data = ["datasets"]
-trace = ["langsmith>=0.7"]
 
 [project.scripts]
 lab = "lab.cli:main"
@@ -19,7 +18,7 @@ lab = "lab.cli:main"
 include = ["lab*"]
 
 [tool.setuptools.package-data]
-lab = ["train/corpus.txt", "data/frozen_eval/**", "ensemble/skills/*.md"]
+lab = ["train/corpus.txt", "data/frozen_eval/**"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

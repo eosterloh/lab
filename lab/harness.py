@@ -1,0 +1,537 @@
+"""Core RSI loop: research (thinker + tooler + coder) -> train -> evaluate -> corpus -> research."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+import json
+
+from lab.config import LabConfig
+from lab.corpus import Corpus
+from lab.data_cache import DEFAULT_MIX, list_cache
+from lab.evals import install_frozen_eval, run_eval
+from lab.gpu import GpuLock
+from lab.jobs import Job, JobManager
+from lab.pack import ArtifactPack, Budgets, PackStore
+from lab.promote import promote_eval
+from lab.prompts import coder_prompt, thinker_prompt, tooler_prompt
+from lab.protocol import CodeAction, ParseError, ThinkerAction, parse_thinker_turn, parse_tool_call
+from lab.roles import Roles
+from lab.sandbox import Sandbox
+from lab.scorer import Scorer
+from lab.tools import MUTATING_TOOLS, call_tool, canonical_call_key
+
+_SANDBOX_READ_TOOLS = frozenset({"list_files", "read_file", "grep_files", "data_stats"})
+
+
+@dataclass
+class ResearchOutcome:
+    train: ThinkerAction | None = None
+    done: bool = False
+    turns: list[dict[str, Any]] = field(default_factory=list)
+    tool_calls: int = 0
+    code_runs: int = 0
+    parse_errors: int = 0
+    error: str | None = None
+
+    @property
+    def reasoning(self) -> str:
+        parts = [str(t.get("reasoning") or "").strip() for t in self.turns if t.get("role") == "thinker"]
+        return "\n\n".join(p for p in parts if p)
+
+
+class Harness:
+    """Lean RSI research loop driven by Erick's three role checkpoints."""
+
+    def __init__(
+        self,
+        cfg: LabConfig,
+        roles: Roles,
+        *,
+        scorer: Scorer | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.roles = roles
+        self.scorer = scorer
+        cfg.run_dir.mkdir(parents=True, exist_ok=True)
+        install_frozen_eval(cfg.frozen_eval_dir)
+        self.corpus = Corpus(cfg.corpus_path)
+        self.packs = PackStore(cfg.packs_dir)
+        self.jobs = JobManager(cfg)
+        self.sandbox = Sandbox(cfg)
+        self.gpu = GpuLock(cfg.gpu_lock_path)
+        self.run_id = cfg.run_dir.name
+        self.last_job_id: str | None = None
+        self.last_pack_hash: str | None = None
+        self.last_eval: dict[str, Any] | None = None
+        self.last_metrics: dict[str, Any] | None = None
+        self.completed_cycles: int = 0
+        self._load_state()
+
+    # ------------------------------------------------------------------ state
+
+    def _load_state(self) -> None:
+        if not self.cfg.state_path.is_file():
+            return
+        raw = json.loads(self.cfg.state_path.read_text(encoding="utf-8"))
+        self.last_job_id = raw.get("last_job_id")
+        self.last_pack_hash = raw.get("last_pack_hash")
+        self.last_eval = raw.get("last_eval")
+        self.last_metrics = raw.get("last_metrics")
+        self.completed_cycles = int(raw.get("completed_cycles") or 0)
+
+    def _save_state(self, cycle: int, history: list[dict[str, Any]]) -> None:
+        best = self.corpus.best_holdout(run_id=self.run_id)
+        payload = {
+            "run_id": self.run_id,
+            "cycle": cycle,
+            "completed_cycles": self.completed_cycles,
+            "roles": self.roles.describe(),
+            "corpus_path": str(self.corpus.jsonl_path),
+            "corpus_records": self.corpus.count(),
+            "last_job_id": self.last_job_id,
+            "last_pack_hash": self.last_pack_hash,
+            "last_checkpoint": self.last_checkpoint(),
+            "last_metrics": self.last_metrics,
+            "last_eval": self.last_eval,
+            "best_confirm_ppl": (best.get("eval") or {}).get("confirm_ppl") if best else None,
+            "history": history[-20:],
+        }
+        tmp = self.cfg.state_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str), encoding="utf-8")
+        tmp.replace(self.cfg.state_path)
+
+    def last_checkpoint(self) -> str | None:
+        ckpts = sorted(p for p in self.cfg.checkpoints_dir.glob("job-*.pt") if p.is_file())
+        if ckpts:
+            return str(ckpts[-1])
+        metrics = self.last_metrics or {}
+        for key in ("run_checkpoint", "checkpoint"):
+            raw = metrics.get(key)
+            if raw and Path(str(raw)).is_file():
+                return str(raw)
+        return None
+
+    def context(self, cycle: int) -> dict[str, Any]:
+        recent = self.corpus.recent(4, run_id=self.run_id)
+        best = self.corpus.best_holdout(run_id=self.run_id)
+        best_all = self.corpus.best_holdout()
+        cache = list_cache(self.cfg.data_cache_dir)
+        ctx: dict[str, Any] = {
+            "run_id": self.run_id,
+            "cycle": cycle,
+            "last_checkpoint": self.last_checkpoint(),
+            "subject_checkpoint": self.cfg.subject_checkpoint,
+            "corpus_total_records": self.corpus.count(),
+            "best_holdout": (
+                {
+                    "id": best["id"],
+                    "cycle": best["cycle"],
+                    "confirm_ppl": (best.get("eval") or {}).get("confirm_ppl"),
+                    "config": best.get("config"),
+                }
+                if best
+                else None
+            ),
+            "recent_cycles": [
+                {
+                    "id": r["id"],
+                    "cycle": r["cycle"],
+                    "hypothesis": r.get("hypothesis"),
+                    "config": r.get("config"),
+                    "confirm_ppl": (r.get("eval") or {}).get("confirm_ppl"),
+                    "confirm_source": (r.get("eval") or {}).get("confirm_source"),
+                    "verdict": r.get("verdict"),
+                }
+                for r in recent
+            ],
+            "cached_data_files": [Path(f["path"]).name for f in cache.get("files", [])][:8],
+            "sandbox_files": self.sandbox.list_files()[:12],
+        }
+        if best_all and (not best or best_all["id"] != best["id"]):
+            ctx["best_overall_holdout"] = {
+                "id": best_all["id"],
+                "run_id": best_all["run_id"],
+                "cycle": best_all["cycle"],
+                "confirm_ppl": (best_all.get("eval") or {}).get("confirm_ppl"),
+                "config": best_all.get("config"),
+            }
+        return ctx
+
+    # ---------------------------------------------------------------- research
+
+    def research(self, cycle: int) -> ResearchOutcome:
+        ctx = self.context(cycle)
+        outcome = ResearchOutcome()
+        seen_calls: set[tuple[str, str]] = set()
+        last_req_sig: tuple[str, str] | None = None
+        consecutive_parse_errors = 0
+
+        for rnd in range(1, self.cfg.max_rounds + 1):
+            prompt = thinker_prompt(ctx, outcome.turns)
+            raw = self.roles.generate("thinker", prompt, max_new_tokens=self.cfg.max_new_tokens)
+            parsed = parse_thinker_turn(raw)
+
+            if isinstance(parsed, ParseError):
+                outcome.parse_errors += 1
+                consecutive_parse_errors += 1
+                outcome.turns.append(
+                    {
+                        "role": "thinker",
+                        "round": rnd,
+                        "reasoning": parsed.reasoning,
+                        "action": "",
+                        "raw": raw,
+                        "error": parsed.message,
+                    }
+                )
+                print(f"[c{cycle} r{rnd}] thinker parse error ({parsed.kind}): {parsed.message}", flush=True)
+                if consecutive_parse_errors >= self.cfg.max_parse_errors:
+                    outcome.error = f"thinker exceeded {self.cfg.max_parse_errors} consecutive parse errors: {parsed.message}"
+                    break
+                continue
+
+            consecutive_parse_errors = 0
+
+            outcome.turns.append(
+                {
+                    "role": "thinker",
+                    "round": rnd,
+                    "reasoning": parsed.reasoning,
+                    "action": parsed.raw_action,
+                    "raw": raw,
+                }
+            )
+
+            if parsed.kind == "done":
+                outcome.done = True
+                print(f"[c{cycle} r{rnd}] thinker -> done", flush=True)
+                break
+
+            if parsed.kind == "train":
+                if parsed.repairs:
+                    print(f"[c{cycle} r{rnd}] visible repairs: {parsed.repairs}", flush=True)
+                outcome.train = parsed
+                print(f"[c{cycle} r{rnd}] thinker -> train config={parsed.config}", flush=True)
+                break
+
+            # Consecutive identical tool/code request guard.
+            req_sig = (parsed.kind, " ".join(parsed.request.lower().split()))
+            if req_sig == last_req_sig:
+                outcome.turns.append(
+                    {
+                        "role": "harness",
+                        "round": rnd,
+                        "error": f"repeated {parsed.kind} request; use the earlier result or choose a different action",
+                    }
+                )
+                continue
+            last_req_sig = req_sig
+
+            if parsed.kind == "tool":
+                if outcome.tool_calls >= self.cfg.max_tool_calls:
+                    outcome.turns.append(
+                        {
+                            "role": "harness",
+                            "round": rnd,
+                            "error": "tool call budget reached; emit ACTION: train {...} or ACTION: done",
+                        }
+                    )
+                    continue
+                self._run_tool_turn(cycle, rnd, parsed.request, ctx, outcome, seen_calls)
+                continue
+
+            if parsed.kind == "code":
+                self._run_code_turn(cycle, rnd, parsed.request, ctx, outcome, seen_calls)
+                continue
+
+        return outcome
+
+    def _run_tool_turn(
+        self,
+        cycle: int,
+        rnd: int,
+        request: str,
+        ctx: dict[str, Any],
+        outcome: ResearchOutcome,
+        seen_calls: set[tuple[str, str]],
+    ) -> None:
+        prompt = tooler_prompt(request, ctx, outcome.turns)
+        raw = self.roles.generate("tooler", prompt, max_new_tokens=384)
+        parsed = parse_tool_call(raw)
+        if parsed is None:
+            outcome.turns.append(
+                {
+                    "role": "tooler",
+                    "round": rnd,
+                    "raw": raw,
+                    "ok": False,
+                    "error": "tooler reply was not a valid tool call JSON; rephrase request or try another action",
+                }
+            )
+            return
+
+        name, args = parsed
+        call_key = canonical_call_key(name, args)
+        if name not in MUTATING_TOOLS and call_key in seen_calls:
+            outcome.turns.append(
+                {
+                    "role": "tooler",
+                    "round": rnd,
+                    "tool": name,
+                    "args": args,
+                    "ok": False,
+                    "error": f"repeated tool call {name}({json.dumps(args, sort_keys=True)}); use the earlier result",
+                }
+            )
+            print(f"[c{cycle} r{rnd}] tooler -> {name} blocked (repeat guard)", flush=True)
+            return
+
+        result = call_tool(self, name, args)
+        outcome.tool_calls += 1
+        if name in MUTATING_TOOLS:
+            seen_calls.difference_update({k for k in seen_calls if k[0] in _SANDBOX_READ_TOOLS})
+        else:
+            seen_calls.add(call_key)
+        outcome.turns.append(
+            {
+                "role": "tooler",
+                "round": rnd,
+                "tool": name,
+                "args": args,
+                "ok": bool(result.get("ok")),
+                "output": result,
+            }
+        )
+        print(f"[c{cycle} r{rnd}] tooler -> {name} ok={result.get('ok')}", flush=True)
+
+    def _run_code_turn(
+        self,
+        cycle: int,
+        rnd: int,
+        request: str,
+        ctx: dict[str, Any],
+        outcome: ResearchOutcome,
+        seen_calls: set[tuple[str, str]],
+    ) -> None:
+        default_path = f"c{cycle}_r{rnd}.py"
+        prompt = coder_prompt(request, ctx, outcome.turns, default_path=default_path)
+        raw = self.roles.generate("coder", prompt, max_new_tokens=1536)
+        action = CodeAction.parse(raw, default_path)
+        if action is None:
+            outcome.turns.append(
+                {
+                    "role": "coder",
+                    "round": rnd,
+                    "raw": raw,
+                    "ok": False,
+                    "error": "coder reply was unparseable; expected a ```python fence or JSON action",
+                }
+            )
+            return
+
+        if "frozen_eval" in action.content or "lm_confirm" in action.content:
+            outcome.turns.append(
+                {
+                    "role": "coder",
+                    "round": rnd,
+                    "tool": "write_and_run",
+                    "ok": False,
+                    "error": "coder script rejected: must not access frozen_eval or lm_confirm",
+                }
+            )
+            return
+
+        path = action.path if action.path.endswith(".py") else f"{action.path}.py"
+        try:
+            if action.run:
+                res = self.sandbox.write_and_run(path, action.content, args=action.args, timeout_s=action.timeout_s)
+                ok_flag = res.get("returncode") == 0
+                tool_name = "write_and_run"
+            else:
+                written = self.sandbox.write_file(path, action.content)
+                res = {"path": written, "written": True}
+                ok_flag = True
+                tool_name = "write_file"
+        except Exception as e:
+            res = {"error": str(e)}
+            ok_flag = False
+            tool_name = "write_and_run"
+
+        outcome.code_runs += 1
+        seen_calls.difference_update({k for k in seen_calls if k[0] in _SANDBOX_READ_TOOLS})
+        outcome.turns.append(
+            {
+                "role": "coder",
+                "round": rnd,
+                "tool": tool_name,
+                "path": path,
+                "ok": ok_flag,
+                "output": res,
+            }
+        )
+        print(f"[c{cycle} r{rnd}] coder -> {tool_name} {path} ok={ok_flag}", flush=True)
+
+    # ------------------------------------------------------------ train + eval
+
+    def _build_pack(self, action: ThinkerAction) -> ArtifactPack:
+        parent = self.last_checkpoint() or self.cfg.subject_checkpoint
+        sources = list(action.sources) or list(DEFAULT_MIX)
+        return ArtifactPack(
+            hypothesis=action.hypothesis,
+            trainer="lab",
+            config=dict(action.config),
+            data_manifest={"sources": sources},
+            eval_suite_id="core",
+            eval_suite_version=1,
+            parent_checkpoint=parent,
+            budgets=Budgets(max_hours=min(0.5, self.cfg.train_max_hours), max_steps=int(action.config["steps"])),
+        )
+
+    def _train_and_eval(self, pack: ArtifactPack) -> tuple[str, Job, dict[str, Any]]:
+        pack.validate()
+        pack_hash = self.packs.save(pack)
+        if not self.gpu.acquire(blocking=False):
+            raise RuntimeError(f"gpu lock held: {self.cfg.gpu_lock_path}")
+        try:
+            job = self.jobs.submit(pack, pack_hash)
+        finally:
+            self.gpu.release()
+        ev = run_eval(self.cfg, pack, job.metrics or None, scorer=self.scorer)
+        self.last_pack_hash = pack_hash
+        self.last_job_id = job.id
+        self.last_metrics = job.metrics or None
+        self.last_eval = ev
+        return pack_hash, job, ev
+
+    def _verdict(self, job: Job, ev: dict[str, Any], prev_best: float | None) -> str:
+        if job.status != "succeeded":
+            return f"train {job.status}: {job.error or 'unknown error'}"
+        ppl = ev.get("confirm_ppl")
+        src = ev.get("confirm_source")
+        if src != "frozen_holdout" or ppl is None:
+            return f"non-holdout confirm_ppl={ppl} ({src})"
+        if prev_best is None:
+            return f"baseline confirm_ppl={ppl:.4f} (frozen_holdout)"
+        delta = float(ppl) - prev_best
+        if delta < 0:
+            return f"improved confirm_ppl {prev_best:.4f} -> {ppl:.4f} ({delta:+.4f})"
+        return f"did not beat best {prev_best:.4f} (got {ppl:.4f}, {delta:+.4f})"
+
+    # -------------------------------------------------------------------- loop
+
+    def run(self, max_cycles: int = 1) -> dict[str, Any]:
+        """Run up to `max_cycles` cycles of research -> train -> eval -> corpus."""
+        history: list[dict[str, Any]] = []
+        start_cycle = self.completed_cycles + 1
+        end_cycle = start_cycle + max(1, int(max_cycles)) - 1
+
+        for cycle in range(start_cycle, end_cycle + 1):
+            print(f"=== cycle {cycle} ===", flush=True)
+            res = self.research(cycle)
+
+            if res.train is None:
+                # Never silently run a fallback default config when the thinker did not emit a valid train action.
+                verdict = "done without training" if res.done else (res.error or "no valid train action")
+                rec = self.corpus.append(
+                    {
+                        "run_id": self.run_id,
+                        "cycle": cycle,
+                        "kind": "research_only",
+                        "hypothesis": "",
+                        "config": {},
+                        "sources": [],
+                        "reasoning": res.reasoning,
+                        "turns": res.turns,
+                        "train": {"status": "skipped", "error": res.error},
+                        "eval": {},
+                        "verdict": verdict,
+                    }
+                )
+                history.append(
+                    {
+                        "cycle": cycle,
+                        "record_id": rec["id"],
+                        "trained": False,
+                        "tool_calls": res.tool_calls,
+                        "code_runs": res.code_runs,
+                        "verdict": verdict,
+                    }
+                )
+                self._save_state(cycle, history)
+                if res.done:
+                    break
+                continue
+
+            prev_best_rec = self.corpus.best_holdout(run_id=self.run_id)
+            prev_best = (
+                float(prev_best_rec["eval"]["confirm_ppl"])
+                if prev_best_rec and (prev_best_rec.get("eval") or {}).get("confirm_ppl") is not None
+                else None
+            )
+
+            pack = self._build_pack(res.train)
+            pack_hash, job, ev = self._train_and_eval(pack)
+            verdict = self._verdict(job, ev, prev_best)
+            promo = promote_eval(
+                self.cfg.run_dir,
+                ev,
+                pack_hash=pack_hash,
+                job_id=job.id,
+                metrics=job.metrics,
+            )
+
+            rec = self.corpus.append(
+                {
+                    "run_id": self.run_id,
+                    "cycle": cycle,
+                    "kind": "cycle",
+                    "hypothesis": res.train.hypothesis,
+                    "config": dict(pack.config),
+                    "sources": list(pack.data_manifest["sources"]),
+                    "repairs": dict(res.train.repairs),
+                    "reasoning": res.reasoning,
+                    "turns": res.turns,
+                    "train": {
+                        "job_id": job.id,
+                        "pack_hash": pack_hash,
+                        "status": job.status,
+                        "error": job.error,
+                        **(job.metrics or {}),
+                    },
+                    "eval": ev,
+                    "verdict": verdict,
+                    "promoted": bool(promo.get("promoted")),
+                }
+            )
+            self.completed_cycles += 1
+            entry = {
+                "cycle": cycle,
+                "record_id": rec["id"],
+                "trained": True,
+                "job_id": job.id,
+                "job_status": job.status,
+                "config": dict(pack.config),
+                "confirm_ppl": ev.get("confirm_ppl"),
+                "confirm_source": ev.get("confirm_source"),
+                "promoted": bool(promo.get("promoted")),
+                "tool_calls": res.tool_calls,
+                "code_runs": res.code_runs,
+                "verdict": verdict,
+            }
+            history.append(entry)
+            self._save_state(cycle, history)
+            print(f"[c{cycle}] {verdict} (promoted={entry['promoted']})", flush=True)
+
+        best = self.corpus.best_holdout(run_id=self.run_id)
+        return {
+            "run_id": self.run_id,
+            "run_dir": str(self.cfg.run_dir),
+            "corpus_path": str(self.corpus.jsonl_path),
+            "completed_cycles": self.completed_cycles,
+            "best_confirm_ppl": (best.get("eval") or {}).get("confirm_ppl") if best else None,
+            "last_checkpoint": self.last_checkpoint(),
+            "last_eval": self.last_eval,
+            "cycles": history,
+        }
