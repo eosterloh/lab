@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 import importlib
+import inspect
 import os
 import sys
 import threading
@@ -32,7 +33,7 @@ class CheckpointNotFoundError(FileNotFoundError):
 
 
 class Backend(Protocol):
-    def generate(self, prompt: str, *, max_new_tokens: int = 1024) -> str: ...
+    def generate(self, prompt: str, *, max_new_tokens: int = 1024, prefill: str | None = None) -> str: ...
 
 
 class ScriptedBackend:
@@ -40,16 +41,22 @@ class ScriptedBackend:
 
     def __init__(self, replies: list[str] | Callable[[str], str]) -> None:
         self.prompts: list[str] = []
+        self.prefills: list[str | None] = []
         self._fn: Callable[[str], str] | None = replies if callable(replies) else None
         self._queue: list[str] = [] if callable(replies) else list(replies)
 
-    def generate(self, prompt: str, *, max_new_tokens: int = 1024) -> str:
+    def generate(self, prompt: str, *, max_new_tokens: int = 1024, prefill: str | None = None) -> str:
         self.prompts.append(prompt)
+        self.prefills.append(prefill)
         if self._fn is not None:
-            return self._fn(prompt)
-        if self._queue:
-            return self._queue.pop(0)
-        return SENTINEL_REPLY
+            reply = self._fn(prompt)
+        elif self._queue:
+            reply = self._queue.pop(0)
+        else:
+            return SENTINEL_REPLY
+        if prefill and not reply.startswith(prefill) and not reply.lstrip().startswith("ACTION:"):
+            reply = prefill + reply
+        return reply
 
     @property
     def remaining(self) -> int:
@@ -74,10 +81,11 @@ class _TinyGPTRunner:
         self.seq_len = seq_len
         self.device = device
 
-    def generate(self, prompt: str, *, max_new_tokens: int = 1024) -> str:
+    def generate(self, prompt: str, *, max_new_tokens: int = 1024, prefill: str | None = None) -> str:
         import torch
 
-        ids = list(prompt.encode("utf-8", errors="replace")) or [0]
+        text_in = prompt + (prefill or "")
+        ids = list(text_in.encode("utf-8", errors="replace")) or [0]
         generated: list[int] = []
         with torch.inference_mode():
             for _ in range(max_new_tokens):
@@ -86,7 +94,7 @@ class _TinyGPTRunner:
                 nxt = int(logits[0, -1].argmax().item())
                 generated.append(nxt)
                 ids.append(nxt)
-        return bytes(i & 0xFF for i in generated).decode("utf-8", errors="replace")
+        return (prefill or "") + bytes(i & 0xFF for i in generated).decode("utf-8", errors="replace")
 
 
 def _try_custom_loader(ckpt_path: Path, role: str, device: str | None) -> Any | None:
@@ -174,7 +182,7 @@ class CheckpointBackend:
     def loaded(self) -> bool:
         return self._runner is not None
 
-    def generate(self, prompt: str, *, max_new_tokens: int = 1024) -> str:
+    def generate(self, prompt: str, *, max_new_tokens: int = 1024, prefill: str | None = None) -> str:
         with self._lock:
             if self._runner is None:
                 self._runner = load_pt_role(
@@ -183,9 +191,17 @@ class CheckpointBackend:
                     device=self.device,
                     infer_root=self.infer_root,
                 )
-            if callable(self._runner) and not hasattr(self._runner, "generate"):
-                return str(self._runner(prompt, max_new_tokens=max_new_tokens))
-            return str(self._runner.generate(prompt, max_new_tokens=max_new_tokens))
+            fn = self._runner.generate if hasattr(self._runner, "generate") else self._runner
+            if prefill is not None:
+                try:
+                    params = inspect.signature(fn).parameters
+                    if "prefill" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                        return str(fn(prompt, max_new_tokens=max_new_tokens, prefill=prefill))
+                except (TypeError, ValueError):
+                    pass
+                out = str(fn(prompt + prefill, max_new_tokens=max_new_tokens))
+                return out if out.startswith(prefill) else prefill + out
+            return str(fn(prompt, max_new_tokens=max_new_tokens))
 
 
 @dataclass
@@ -201,8 +217,11 @@ class Roles:
             raise KeyError(f"unknown role {role!r}; expected one of {ROLES}")
         return getattr(self, role)
 
-    def generate(self, role: str, prompt: str, *, max_new_tokens: int = 1024) -> str:
-        return self.backend(role).generate(prompt, max_new_tokens=max_new_tokens)
+    def generate(self, role: str, prompt: str, *, max_new_tokens: int = 1024, prefill: str | None = None) -> str:
+        b = self.backend(role)
+        if prefill is not None:
+            return b.generate(prompt, max_new_tokens=max_new_tokens, prefill=prefill)
+        return b.generate(prompt, max_new_tokens=max_new_tokens)
 
     def describe(self) -> dict[str, str]:
         out: dict[str, str] = {}

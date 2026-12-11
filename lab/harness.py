@@ -15,7 +15,7 @@ from lab.gpu import GpuLock
 from lab.jobs import Job, JobManager
 from lab.pack import ArtifactPack, BASE_LAB_CONFIG, Budgets, PackStore, config_signature
 from lab.promote import promote_eval
-from lab.prompts import coder_prompt, thinker_prompt, tooler_prompt
+from lab.prompts import _clip_lines, _fmt_cfg, coder_prompt, thinker_prompt, tooler_prompt
 from lab.protocol import (
     CodeAction,
     ParseError,
@@ -30,11 +30,11 @@ from lab.scorer import Scorer
 from lab.tools import MUTATING_TOOLS, call_tool, canonical_call_key
 
 _SANDBOX_READ_TOOLS = frozenset({"list_files", "read_file", "grep_files", "data_stats"})
-_FINAL_ROUND_NOTE = "Final round: do not call tool or code. End with ACTION: train {...} or ACTION: done.\n"
-_FORCE_TRAIN_OR_DONE_NOTE = (
-    "Forced choice: do not call tool or code. "
-    'End with exactly ONE action line: ACTION: train {"hypothesis": "...", "config": {...}} or ACTION: done\n'
-)
+_ACTION_PREFILL = "ACTION: "
+_TRAIN_PREFILL = 'ACTION: train {"hypothesis": "'
+_CORPUS_SEED_MAX_CHARS = 360
+_EVAL_SUITE_ID = "core"
+_EVAL_SUITE_VERSION = 1
 
 
 @dataclass
@@ -149,7 +149,7 @@ class Harness:
         recent = list(reversed(trained[:6]))
         if best and all(r["id"] != best["id"] for r in recent):
             recent = [best, *recent[-5:]]
-        best_all = self.corpus.best_holdout()
+        best_all = self.corpus.best_holdout(suite_id=_EVAL_SUITE_ID, suite_version=_EVAL_SUITE_VERSION)
         parent_cfg = dict(trained[0]["config"]) if trained else None
         last_warnings = list(trained[0].get("warnings") or []) if trained else []
         cache = list_cache(self.cfg.data_cache_dir)
@@ -207,9 +207,19 @@ class Harness:
         query = " ".join(
             [str((best or {}).get("hypothesis") or ""), " ".join(f"{k}={v}" for k, v in seed_cfg.items()), "improved lr steps"]
         )
-        for h in self.corpus.search(query, limit=3):
-            lines.append(f"- {h['id']} [{h['verdict']}] ppl={h['confirm_ppl']} :: {h['snippet'][:160]}")
-        ctx["corpus_seeds"] = "\n".join(lines)
+        kept_seeds = 0
+        for h in self.corpus.search(query, limit=8):
+            if (
+                h.get("confirm_source") != "frozen_holdout"
+                or h.get("eval_suite_id") != _EVAL_SUITE_ID
+                or h.get("eval_suite_version") != _EVAL_SUITE_VERSION
+            ):
+                continue
+            lines.append(f"- {h['id']} ppl={h['confirm_ppl']} {_fmt_cfg(h.get('config'))} :: {str(h.get('hypothesis') or '')[:70]}")
+            kept_seeds += 1
+            if kept_seeds >= 3:
+                break
+        ctx["corpus_seeds"] = _clip_lines(lines, _CORPUS_SEED_MAX_CHARS)
         ctx["max_tool_calls"] = self.cfg.max_tool_calls
         return ctx
 
@@ -221,40 +231,61 @@ class Harness:
         reasoning: str,
         raw: str,
         *,
+        prompt: str = "",
         action: str = "",
+        parsed_action: str | None = None,
+        error_kind: str | None = None,
         error: str | None = None,
         event: str | None = None,
+        prefill: str | None = None,
         trigger: str | None = None,
+        sft_prompt: str | None = None,
+        sft_completion: str | None = None,
     ) -> dict[str, Any]:
-        t: dict[str, Any] = {"role": "thinker", "round": rnd, "reasoning": reasoning, "action": action, "raw": raw}
-        if error:
-            t["error"] = error
-        if event:
-            t["event"] = event
-        if trigger:
-            t["trigger"] = trigger
+        t: dict[str, Any] = {
+            "role": "thinker",
+            "round": rnd,
+            "prompt": prompt,
+            "raw": raw,
+            "reasoning": reasoning,
+            "action": action,
+            "parsed_action": parsed_action,
+            "error_kind": error_kind,
+        }
+        for k, v in (
+            ("error", error),
+            ("event", event),
+            ("prefill", prefill),
+            ("trigger", trigger),
+            ("sft_prompt", sft_prompt),
+            ("sft_completion", sft_completion),
+        ):
+            if v is not None:
+                t[k] = v
         return t
 
     def _ask_thinker(
-        self, prompt: str, *, cycle: int, rnd: int, parent_cfg: dict[str, Any], final_round: bool, turns: list[dict[str, Any]]
-    ) -> tuple[ThinkerAction | ParseError, str, str | None]:
+        self, prompt: str, *, cycle: int, rnd: int, parent_cfg: dict[str, Any], turns: list[dict[str, Any]]
+    ) -> tuple[ThinkerAction | ParseError, str, str, dict[str, Any]]:
         raw = self.roles.generate("thinker", prompt, max_new_tokens=self.cfg.max_new_tokens)
         parsed = parse_thinker_turn(raw, parent_config=parent_cfg)
         if isinstance(parsed, ParseError) and parsed.kind in {"missing_action", "empty", "empty_action"}:
-            turns.append(self._thinker_turn(rnd, parsed.reasoning, raw, error=parsed.message, event="missing_action"))
-            suffix = (
-                'End with exactly ONE action line: ACTION: train {"hypothesis": "...", "config": {...}} or ACTION: done\n'
-                if final_round
-                else "End with exactly ONE action line: ACTION: tool <request> | ACTION: code <request> | "
-                'ACTION: train {"hypothesis": "...", "config": {...}} | ACTION: done\n'
+            turns.append(
+                self._thinker_turn(
+                    rnd, parsed.reasoning, raw, prompt=prompt, error_kind=parsed.kind, error=parsed.message, event="missing_action"
+                )
             )
-            reask = f"{prompt}{parsed.reasoning}\n\n{suffix}" if parsed.reasoning else f"{prompt}{suffix}"
-            raw2 = self.roles.generate("thinker", reask, max_new_tokens=self.cfg.max_new_tokens)
+            cont_prompt = f"{prompt}{parsed.reasoning}\n" if parsed.reasoning else prompt
+            raw2 = self.roles.generate(
+                "thinker", cont_prompt, max_new_tokens=min(256, self.cfg.max_new_tokens), prefill=_ACTION_PREFILL
+            )
             parsed2 = parse_thinker_turn(raw2, parent_config=parent_cfg)
             label = parsed2.kind if isinstance(parsed2, ThinkerAction) else f"error:{parsed2.kind}"
-            print(f"[c{cycle} r{rnd}] reask ({parsed.kind}) -> {label}", flush=True)
-            return parsed2, raw2, "reask"
-        return parsed, raw, None
+            print(f"[c{cycle} r{rnd}] prefill ({parsed.kind}, {_ACTION_PREFILL!r}) -> {label}", flush=True)
+            sft_comp = f"{parsed.reasoning}\n{raw2}".strip() if parsed.reasoning else raw2
+            meta = {"event": "prefill", "prefill": _ACTION_PREFILL, "sft_prompt": prompt, "sft_completion": sft_comp}
+            return parsed2, cont_prompt, raw2, meta
+        return parsed, prompt, raw, {}
 
     def _accept_train(
         self, action: ThinkerAction, *, cycle: int, rnd: int, real_parent_cfg: dict[str, Any] | None, best_cfg: dict[str, Any] | None
@@ -276,40 +307,65 @@ class Harness:
         *,
         cycle: int,
         rnd: int,
+        seed_reasoning: str,
         parent_cfg: dict[str, Any],
         real_parent_cfg: dict[str, Any] | None,
         best_cfg: dict[str, Any] | None,
         prior_configs: set[tuple[tuple[str, Any], ...]],
         trigger: str,
     ) -> bool:
-        """One forced train-or-done-only prompt; always logged to stdout and turns. Returns True if resolved."""
-        raw = self.roles.generate("thinker", thinker_prompt(ctx, outcome.turns) + _FORCE_TRAIN_OR_DONE_NOTE, max_new_tokens=self.cfg.max_new_tokens)
+        """Continue from literal train prefill; fall back cleanly to ACTION: done if it fails to parse."""
+        base_prompt = thinker_prompt(ctx, outcome.turns)
+        cont_prompt = f"{base_prompt}{seed_reasoning}\n" if seed_reasoning else base_prompt
+        raw = self.roles.generate(
+            "thinker", cont_prompt, max_new_tokens=min(256, self.cfg.max_new_tokens), prefill=_TRAIN_PREFILL
+        )
         parsed = parse_thinker_turn(raw, parent_config=parent_cfg)
+
         err_msg: str | None = None
+        err_kind: str | None = None
         resolved = False
         if isinstance(parsed, ParseError):
-            err_msg, label = parsed.message, f"error:{parsed.kind}"
-        elif parsed.kind not in {"train", "done"}:
-            err_msg, label = f"forced train/done rejected {parsed.kind}; emit ACTION: train {{...}} or ACTION: done", f"rejected:{parsed.kind}"
-        elif parsed.kind == "train" and config_signature(parsed.config) in prior_configs:
-            err_msg, label = f"config repeats the parent or an earlier config in this run ({json.dumps(parsed.config, sort_keys=True)}).", "rejected:repeat_config"
+            err_msg, err_kind, label = parsed.message, parsed.kind, f"error:{parsed.kind}"
+        elif parsed.kind != "train":
+            err_msg, err_kind, label = f"forced train prefill yielded {parsed.kind}", f"unexpected_{parsed.kind}", f"rejected:{parsed.kind}"
+        elif config_signature(parsed.config) in prior_configs:
+            err_msg = f"config repeats the parent or an earlier config in this run ({json.dumps(parsed.config, sort_keys=True)})."
+            err_kind, label = "repeat_config", "rejected:repeat_config"
         else:
-            resolved, label = True, parsed.kind
+            resolved, label = True, "train"
+
+        sft_comp = f"{seed_reasoning}\n{raw}".strip() if seed_reasoning else raw
+        outcome.turns.append(
+            self._thinker_turn(
+                rnd,
+                parsed.reasoning,
+                raw,
+                prompt=cont_prompt,
+                action=parsed.raw_action if isinstance(parsed, ThinkerAction) else "",
+                parsed_action=parsed.kind if resolved and isinstance(parsed, ThinkerAction) else None,
+                error_kind=err_kind,
+                error=err_msg,
+                event="forced_prefill",
+                prefill=_TRAIN_PREFILL,
+                trigger=trigger,
+                sft_prompt=base_prompt,
+                sft_completion=sft_comp,
+            )
+        )
+        print(f"[c{cycle} r{rnd}] prefill forced ({trigger}, {_TRAIN_PREFILL!r}) -> {label}", flush=True)
+        if resolved and isinstance(parsed, ThinkerAction):
+            outcome.train = self._accept_train(parsed, cycle=cycle, rnd=rnd, real_parent_cfg=real_parent_cfg, best_cfg=best_cfg)
+            return True
 
         outcome.turns.append(
             self._thinker_turn(
-                rnd, parsed.reasoning, raw,
-                action=parsed.raw_action if isinstance(parsed, ThinkerAction) else "",
-                error=err_msg, event="forced_choice", trigger=trigger,
+                rnd, "", "ACTION: done", prompt=base_prompt, action="done", parsed_action="done", event="forced_fallback", trigger=trigger
             )
         )
-        print(f"[c{cycle} r{rnd}] forced train/done ({trigger}) -> {label}", flush=True)
-        if resolved and isinstance(parsed, ThinkerAction):
-            if parsed.kind == "done":
-                outcome.done = True
-            else:
-                outcome.train = self._accept_train(parsed, cycle=cycle, rnd=rnd, real_parent_cfg=real_parent_cfg, best_cfg=best_cfg)
-        return resolved
+        print(f"[c{cycle} r{rnd}] prefill forced ({trigger}) -> fallback ACTION: done", flush=True)
+        outcome.done = True
+        return True
 
     def research(self, cycle: int) -> ResearchOutcome:
         ctx = self.context(cycle)
@@ -327,28 +383,33 @@ class Harness:
         for rnd in range(1, self.cfg.max_rounds + 1):
             ctx["tool_calls"] = outcome.tool_calls
             final_round = rnd == self.cfg.max_rounds
-            prompt = thinker_prompt(ctx, outcome.turns) + (_FINAL_ROUND_NOTE if final_round else "")
-            parsed, raw, event = self._ask_thinker(
-                prompt, cycle=cycle, rnd=rnd, parent_cfg=parent_cfg, final_round=final_round, turns=outcome.turns
+            prompt = thinker_prompt(ctx, outcome.turns)
+            parsed, used_prompt, raw, meta = self._ask_thinker(
+                prompt, cycle=cycle, rnd=rnd, parent_cfg=parent_cfg, turns=outcome.turns
             )
 
             if final_round and isinstance(parsed, ThinkerAction) and parsed.kind in {"tool", "code"}:
-                outcome.turns.append(self._thinker_turn(rnd, parsed.reasoning, raw, action=parsed.raw_action, event=event))
-                outcome.turns.append({"role": "harness", "round": rnd, "error": "final round: tool/code closed; emit ACTION: train {...} or ACTION: done"})
-                if self._force_train_or_done(ctx, outcome, cycle=cycle, rnd=rnd, trigger="final_round", **force_kw):
-                    break
-                outcome.parse_errors += 1
-                continue
+                outcome.turns.append(
+                    self._thinker_turn(rnd, parsed.reasoning, raw, prompt=used_prompt, action=parsed.raw_action, parsed_action=parsed.kind, **meta)
+                )
+                outcome.turns.append({"role": "harness", "round": rnd, "error": "final round: tool/code closed"})
+                self._force_train_or_done(ctx, outcome, cycle=cycle, rnd=rnd, seed_reasoning=parsed.reasoning, trigger="final_round", **force_kw)
+                break
 
             if isinstance(parsed, ParseError):
                 outcome.parse_errors += 1
                 consecutive_parse_errors += 1
-                outcome.turns.append(self._thinker_turn(rnd, parsed.reasoning, raw, error=parsed.message, event=event))
+                outcome.turns.append(
+                    self._thinker_turn(rnd, parsed.reasoning, raw, prompt=used_prompt, error_kind=parsed.kind, error=parsed.message, **meta)
+                )
                 print(f"[c{cycle} r{rnd}] thinker parse error ({parsed.kind}): {parsed.message}", flush=True)
                 if not forced_on_errors and consecutive_parse_errors >= min(2, self.cfg.max_parse_errors):
                     forced_on_errors = True
-                    if self._force_train_or_done(ctx, outcome, cycle=cycle, rnd=rnd, trigger=f"parse_errors={consecutive_parse_errors}", **force_kw):
-                        break
+                    seed_r = next((str(t.get("reasoning") or "") for t in reversed(outcome.turns) if t.get("role") == "thinker" and t.get("reasoning")), "")
+                    self._force_train_or_done(
+                        ctx, outcome, cycle=cycle, rnd=rnd, seed_reasoning=seed_r, trigger=f"parse_errors={consecutive_parse_errors}", **force_kw
+                    )
+                    break
                 if consecutive_parse_errors >= self.cfg.max_parse_errors:
                     outcome.error = f"thinker exceeded {self.cfg.max_parse_errors} consecutive parse errors: {parsed.message}"
                     break
@@ -361,13 +422,21 @@ class Harness:
                     f"config repeats the parent or an earlier config in this run ({json.dumps(parsed.config, sort_keys=True)}). "
                     "Change at least one config key (lr, steps, hidden, layers, heads, seq_len, or batch) and emit ACTION: train again."
                 )
-                outcome.turns.append(self._thinker_turn(rnd, parsed.reasoning, raw, action=parsed.raw_action, error=err_msg, event=event))
+                outcome.turns.append(
+                    self._thinker_turn(
+                        rnd, parsed.reasoning, raw, prompt=used_prompt, action=parsed.raw_action,
+                        parsed_action="train", error_kind="repeat_config", error=err_msg, **meta,
+                    )
+                )
                 print(f"[c{cycle} r{rnd}] rejected repeat config: {parsed.config}", flush=True)
-                if final_round and self._force_train_or_done(ctx, outcome, cycle=cycle, rnd=rnd, trigger="final_round_repeat", **force_kw):
+                if final_round:
+                    self._force_train_or_done(ctx, outcome, cycle=cycle, rnd=rnd, seed_reasoning=parsed.reasoning, trigger="final_round_repeat", **force_kw)
                     break
                 continue
 
-            outcome.turns.append(self._thinker_turn(rnd, parsed.reasoning, raw, action=parsed.raw_action, event=event))
+            outcome.turns.append(
+                self._thinker_turn(rnd, parsed.reasoning, raw, prompt=used_prompt, action=parsed.raw_action, parsed_action=parsed.kind, **meta)
+            )
 
             if parsed.kind == "done":
                 outcome.done = True
@@ -634,6 +703,11 @@ class Harness:
                 if prev_best_rec and (prev_best_rec.get("eval") or {}).get("confirm_ppl") is not None
                 else None
             )
+            parent_ppl = (
+                float(self.last_eval["confirm_ppl"])
+                if self.last_eval and self.last_eval.get("confirm_ppl") is not None
+                else None
+            )
 
             pack = self._build_pack(res.train, cycle)
             pack_hash, job, ev = self._train_and_eval(pack)
@@ -659,6 +733,7 @@ class Harness:
                     "warnings": list(res.train.warnings),
                     "reasoning": res.reasoning,
                     "turns": res.turns,
+                    "parent_confirm_ppl": parent_ppl,
                     "train": {
                         "job_id": job.id,
                         "pack_hash": pack_hash,

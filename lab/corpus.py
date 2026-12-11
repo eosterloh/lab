@@ -328,27 +328,42 @@ class Corpus:
                 ).fetchall()
         return [json.loads(r["json"]) for r in rows]
 
-    def best_holdout(self, *, run_id: str | None = None) -> dict[str, Any] | None:
+    def best_holdout(
+        self,
+        *,
+        run_id: str | None = None,
+        suite_id: str | None = None,
+        suite_version: int | None = None,
+    ) -> dict[str, Any] | None:
         self.sync()
         with self._connect() as conn:
             if run_id is not None:
-                row = conn.execute(
+                rows = conn.execute(
                     """
                     SELECT json FROM records
                     WHERE run_id = ? AND has_holdout_eval = 1 AND confirm_ppl IS NOT NULL
-                    ORDER BY confirm_ppl ASC LIMIT 1
+                    ORDER BY confirm_ppl ASC
                     """,
                     (run_id,),
-                ).fetchone()
+                ).fetchall()
             else:
-                row = conn.execute(
+                rows = conn.execute(
                     """
                     SELECT json FROM records
                     WHERE has_holdout_eval = 1 AND confirm_ppl IS NOT NULL
-                    ORDER BY confirm_ppl ASC LIMIT 1
+                    ORDER BY confirm_ppl ASC
                     """
-                ).fetchone()
-        return json.loads(row["json"]) if row else None
+                ).fetchall()
+        for row in rows:
+            rec = json.loads(row["json"])
+            if suite_id is not None or suite_version is not None:
+                ev = rec.get("eval") or {}
+                if suite_id is not None and ev.get("suite_id") != suite_id:
+                    continue
+                if suite_version is not None and ev.get("suite_version") != suite_version:
+                    continue
+            return rec
+        return None
 
     def search(
         self,
@@ -402,6 +417,7 @@ class Corpus:
             has_h = bool(r["has_holdout_eval"])
             score = _rank_score(float(r["raw_bm25"]), has_r, has_h)
             snippet = str(rec.get("reasoning") or rec.get("text") or "").strip().replace("\n", " ")[:240]
+            ev = rec.get("eval") or {}
             scored.append(
                 (
                     score,
@@ -415,6 +431,8 @@ class Corpus:
                         "config": rec.get("config") or {},
                         "confirm_ppl": r["confirm_ppl"],
                         "confirm_source": r["confirm_source"],
+                        "eval_suite_id": ev.get("suite_id"),
+                        "eval_suite_version": ev.get("suite_version"),
                         "has_reasoning": has_r,
                         "has_holdout_eval": has_h,
                         "verdict": r["verdict"],

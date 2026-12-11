@@ -125,6 +125,12 @@ def test_slm270_checkpoint_loads_by_default_and_kv_cache_matches_full_forward(tm
     assert isinstance(out, str) and backend.loaded is True
     assert isinstance(backend._runner, SLMRole)
 
+    # Explicit generation prefill continues from literal prefix without prose re-ask.
+    prefilled = backend.generate("tok8 tok9\n", max_new_tokens=4, prefill="ACTION: ")
+    assert prefilled.startswith("ACTION:")
+    train_prefilled = backend.generate("tok8 tok9\n", max_new_tokens=4, prefill='ACTION: train {"hypothesis": "')
+    assert train_prefilled.startswith('ACTION: train {"hypothesis": "')
+
     # Verify KV-cached incremental forward matches single-shot full-sequence forward.
     runner = backend._runner
     full_ids = torch.tensor([[0, 8, 9, 10, 11]], dtype=torch.long)

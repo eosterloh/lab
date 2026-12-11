@@ -141,8 +141,6 @@ def _observation(ctx: dict[str, Any]) -> str:
     lines = [
         f"cycle={ctx.get('cycle')} phase=research trial=0/1",
         f"last_eval.confirm_ppl={last_ppl} source={last_src}",
-        f"subject_checkpoint={ctx.get('subject_checkpoint')}",
-        f"last_checkpoint={ctx.get('last_checkpoint')}",
     ]
     if best.get("confirm_ppl") is not None:
         lines.append(f"best_episode={best.get('id')} confirm_ppl={best.get('confirm_ppl')}")
@@ -152,16 +150,18 @@ def _observation(ctx: dict[str, Any]) -> str:
             b = min(scored, key=lambda r: float(r["confirm_ppl"]))
             lines.append(f"best_episode={b.get('id')} confirm_ppl={b.get('confirm_ppl')}")
     if recent:
-        lines.append("episodes (last 6):")
+        lines.append("this run's trained configs (last 6):")
         for r in recent[-6:]:
             cfg = r.get("config") or {}
             bits = "".join(f" {k}={cfg[k]}" for k in (*_CFG_KEYS, "batch") if k in cfg)
             status = r.get("status") or r.get("verdict")
             lines.append(f"  - {r.get('id')} confirm_ppl={r.get('confirm_ppl')} status={status}{bits} :: {_clip(r.get('hypothesis') or '', 60)}")
     else:
-        lines.append("episodes: none yet")
+        lines.append("this run's trained configs: none yet")
     for w in list(ctx.get("last_warnings") or [])[:2]:
         lines.append(f"warning: {w}")
+    lines.append(f"subject_checkpoint={ctx.get('subject_checkpoint')}")
+    lines.append(f"last_checkpoint={ctx.get('last_checkpoint')}")
     lines.append(f"data_cache={list(ctx.get('cached_data_files') or [])[:8]} default_mix={list(DEFAULT_MIX)}")
     lines.append(f"research_budget: tool_calls={ctx.get('tool_calls', 0)}/{ctx.get('max_tool_calls')} seconds_left=None")
     return _clip_lines(lines, 1200)
