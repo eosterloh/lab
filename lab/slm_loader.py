@@ -165,9 +165,9 @@ class SLMRole:
         return F.linear(_rms(x[:, -1:], s["norm.weight"], eps), s["embed.weight"]), new
 
     @torch.inference_mode()
-    def generate(self, prompt: str, *, max_new_tokens: int = 1024) -> str:
+    def generate(self, prompt: str, *, max_new_tokens: int = 1024, prefill: str | None = None) -> str:
         role = self.role
-        pre = PREFILL.get(role or "", "")
+        pre = PREFILL.get(role or "", "") if prefill is None else prefill
         ids = [self.bos] + self.tok.encode(prompt, add_special_tokens=False).ids
         if pre:
             ids = ids + self.tok.encode(pre, add_special_tokens=False).ids
