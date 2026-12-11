@@ -45,8 +45,20 @@ def _strip_special(text: str) -> str:
     return text
 
 
-def _extract_balanced_json(blob: str) -> tuple[dict[str, Any] | None, str | None]:
-    """Extract the first complete JSON object, reporting truncation explicitly."""
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    dups: list[str] = []
+    for k, v in pairs:
+        if k in out:
+            dups.append(k)
+        out[k] = v
+    if dups:
+        raise ValueError(f"duplicate JSON key(s): {', '.join(dict.fromkeys(dups))}")
+    return out
+
+
+def _extract_balanced_json(blob: str, *, reject_duplicate_keys: bool = False) -> tuple[dict[str, Any] | None, str | None]:
+    """Extract the first complete JSON object, reporting truncation and optional duplicate keys explicitly."""
     cleaned = _strip_special(blob).strip()
     fenced = re.search(r"```(?:json|JSON)?\s*(\{.*\})\s*```", cleaned, re.DOTALL)
     if fenced:
@@ -81,12 +93,51 @@ def _extract_balanced_json(blob: str) -> tuple[dict[str, Any] | None, str | None
         return None, "truncated JSON (unclosed braces or string — emit the full JSON object)"
     raw_obj = tail[: end_idx + 1]
     try:
-        data = json.loads(raw_obj)
+        hook = _no_duplicate_keys if reject_duplicate_keys else None
+        data = json.loads(raw_obj, object_pairs_hook=hook)
     except json.JSONDecodeError as e:
         return None, f"invalid JSON ({e.msg} at col {e.colno})"
+    except ValueError as e:
+        return None, str(e)
     if not isinstance(data, dict):
         return None, "expected a JSON object"
     return data, None
+
+
+_ARCH_KEYS = ("hidden", "layers", "heads", "seq_len")
+
+
+def _approx_params(cfg: dict[str, Any]) -> int:
+    h, layers, seq = int(cfg["hidden"]), int(cfg["layers"]), int(cfg["seq_len"])
+    return 512 * h + seq * h + layers * 12 * h * h
+
+
+def check_from_scratch_regression(
+    config: dict[str, Any],
+    parent_config: dict[str, Any] | None,
+    best_config: dict[str, Any] | None,
+) -> list[str]:
+    """Warn (never block) when a from-scratch proposal shrinks the model or uses far fewer steps than the run's best."""
+    if not parent_config or not best_config:
+        return []
+    if not all(k in parent_config and k in best_config and k in config for k in (*_ARCH_KEYS, "steps")):
+        return []
+    from_scratch = any(int(config[k]) != int(parent_config[k]) for k in _ARCH_KEYS)
+    if not from_scratch:
+        return []
+    warnings: list[str] = []
+    if _approx_params(config) < _approx_params(best_config):
+        warnings.append(
+            f"from-scratch proposal shrinks model vs run best "
+            f"(hidden={config['hidden']} layers={config['layers']} seq_len={config['seq_len']} "
+            f"vs best hidden={best_config['hidden']} layers={best_config['layers']} seq_len={best_config['seq_len']})"
+        )
+    best_steps = int(best_config["steps"])
+    if int(config["steps"]) < max(1, best_steps // 2):
+        warnings.append(
+            f"from-scratch proposal uses far fewer steps ({config['steps']}) than run best ({best_steps})"
+        )
+    return warnings
 
 
 def check_hypothesis_config_mismatch(hypothesis: str, config: dict[str, Any]) -> list[str]:
@@ -156,10 +207,11 @@ class ThinkerAction:
 def _parse_train_payload(
     payload: str, reasoning: str, parent_config: dict[str, Any] | None = None
 ) -> ThinkerAction | ParseError:
-    data, err = _extract_balanced_json(payload)
+    data, err = _extract_balanced_json(payload, reject_duplicate_keys=True)
     if err is not None or data is None:
+        kind = "truncated_json" if err and "truncated" in err else ("duplicate_key" if err and "duplicate JSON" in err else "invalid_json")
         return ParseError(
-            kind="truncated_json" if err and "truncated" in err else "invalid_json",
+            kind=kind,
             message=(
                 f"parse error in ACTION: train: {err}. "
                 'Emit valid JSON: ACTION: train {"hypothesis": "...", "config": {...}}'
@@ -354,6 +406,7 @@ __all__ = [
     "LAB_REQUIRED_CONFIG_KEYS",
     "ParseError",
     "ThinkerAction",
+    "check_from_scratch_regression",
     "check_hypothesis_config_mismatch",
     "parse_thinker_turn",
     "parse_tool_call",
