@@ -32,15 +32,29 @@ from lab.tools import MUTATING_TOOLS, call_tool, canonical_call_key
 _SANDBOX_READ_TOOLS = frozenset({"list_files", "read_file", "grep_files", "data_stats"})
 _ACTION_PREFILL = "ACTION: "
 _TRAIN_PREFILL = 'ACTION: train {"hypothesis": "'
+_CONFIG_PREFILL = 'ACTION: train {"hypothesis": "explore new training config", "config": {'
 _CORPUS_SEED_MAX_CHARS = 360
 _EVAL_SUITE_ID = "core"
 _EVAL_SUITE_VERSION = 1
+
+
+def _seed_tier(hit: dict[str, Any]) -> str | None:
+    """Classify a corpus hit: 'current' (core v1), 'legacy' (untagged), or None (different suite / proxy)."""
+    if hit.get("confirm_source") != "frozen_holdout":
+        return None
+    sid, sver = hit.get("eval_suite_id"), hit.get("eval_suite_version")
+    if sid == _EVAL_SUITE_ID and sver == _EVAL_SUITE_VERSION:
+        return "current"
+    if sid is None and sver is None:
+        return "legacy"
+    return None
 
 
 @dataclass
 class ResearchOutcome:
     train: ThinkerAction | None = None
     done: bool = False
+    forced_fallback: bool = False
     turns: list[dict[str, Any]] = field(default_factory=list)
     tool_calls: int = 0
     code_runs: int = 0
@@ -198,27 +212,27 @@ class Harness:
                 "confirm_ppl": (best_all.get("eval") or {}).get("confirm_ppl"),
                 "config": best_all.get("config"),
             }
-        lines = [
-            f"best overall: {best_all['id']} confirm_ppl={(best_all.get('eval') or {}).get('confirm_ppl')}"
-            if best_all
-            else "best overall: none yet"
-        ]
         seed_cfg = parent_cfg or (best or {}).get("config") or {}
         query = " ".join(
             [str((best or {}).get("hypothesis") or ""), " ".join(f"{k}={v}" for k, v in seed_cfg.items()), "improved lr steps"]
         )
-        kept_seeds = 0
-        for h in self.corpus.search(query, limit=8):
-            if (
-                h.get("confirm_source") != "frozen_holdout"
-                or h.get("eval_suite_id") != _EVAL_SUITE_ID
-                or h.get("eval_suite_version") != _EVAL_SUITE_VERSION
-            ):
-                continue
-            lines.append(f"- {h['id']} ppl={h['confirm_ppl']} {_fmt_cfg(h.get('config'))} :: {str(h.get('hypothesis') or '')[:70]}")
-            kept_seeds += 1
-            if kept_seeds >= 3:
-                break
+        hits = self.corpus.search(query, limit=12)
+        current_hits = [h for h in hits if _seed_tier(h) == "current"]
+        legacy_hits = [h for h in hits if _seed_tier(h) == "legacy"]
+        use_legacy = not current_hits and bool(legacy_hits)
+        if best_all:
+            header = f"best overall: {best_all['id']} confirm_ppl={(best_all.get('eval') or {}).get('confirm_ppl')}"
+        elif use_legacy:
+            header = "best overall: none yet (legacy seeds; different eval scale)"
+        else:
+            header = "best overall: none yet"
+        lines = [header]
+        if current_hits:
+            for h in current_hits[:3]:
+                lines.append(f"- {h['id']} ppl={h['confirm_ppl']} {_fmt_cfg(h.get('config'))} :: {str(h.get('hypothesis') or '')[:70]}")
+        else:
+            for h in legacy_hits[:3]:
+                lines.append(f"- [legacy] {h['id']} {_fmt_cfg(h.get('config'))} :: {str(h.get('hypothesis') or '')[:70]}")
         ctx["corpus_seeds"] = _clip_lines(lines, _CORPUS_SEED_MAX_CHARS)
         ctx["max_tool_calls"] = self.cfg.max_tool_calls
         return ctx
@@ -314,49 +328,51 @@ class Harness:
         prior_configs: set[tuple[tuple[str, Any], ...]],
         trigger: str,
     ) -> bool:
-        """Continue from literal train prefill; fall back cleanly to ACTION: done if it fails to parse."""
+        """Try literal train prefill, retry with open config prefill if needed, else fall back to ACTION: done."""
         base_prompt = thinker_prompt(ctx, outcome.turns)
         cont_prompt = f"{base_prompt}{seed_reasoning}\n" if seed_reasoning else base_prompt
-        raw = self.roles.generate(
-            "thinker", cont_prompt, max_new_tokens=min(256, self.cfg.max_new_tokens), prefill=_TRAIN_PREFILL
-        )
-        parsed = parse_thinker_turn(raw, parent_config=parent_cfg)
 
-        err_msg: str | None = None
-        err_kind: str | None = None
-        resolved = False
-        if isinstance(parsed, ParseError):
-            err_msg, err_kind, label = parsed.message, parsed.kind, f"error:{parsed.kind}"
-        elif parsed.kind != "train":
-            err_msg, err_kind, label = f"forced train prefill yielded {parsed.kind}", f"unexpected_{parsed.kind}", f"rejected:{parsed.kind}"
-        elif config_signature(parsed.config) in prior_configs:
-            err_msg = f"config repeats the parent or an earlier config in this run ({json.dumps(parsed.config, sort_keys=True)})."
-            err_kind, label = "repeat_config", "rejected:repeat_config"
-        else:
-            resolved, label = True, "train"
-
-        sft_comp = f"{seed_reasoning}\n{raw}".strip() if seed_reasoning else raw
-        outcome.turns.append(
-            self._thinker_turn(
-                rnd,
-                parsed.reasoning,
-                raw,
-                prompt=cont_prompt,
-                action=parsed.raw_action if isinstance(parsed, ThinkerAction) else "",
-                parsed_action=parsed.kind if resolved and isinstance(parsed, ThinkerAction) else None,
-                error_kind=err_kind,
-                error=err_msg,
-                event="forced_prefill",
-                prefill=_TRAIN_PREFILL,
-                trigger=trigger,
-                sft_prompt=base_prompt,
-                sft_completion=sft_comp,
+        for prefill in (_TRAIN_PREFILL, _CONFIG_PREFILL):
+            raw = self.roles.generate(
+                "thinker", cont_prompt, max_new_tokens=min(256, self.cfg.max_new_tokens), prefill=prefill
             )
-        )
-        print(f"[c{cycle} r{rnd}] prefill forced ({trigger}, {_TRAIN_PREFILL!r}) -> {label}", flush=True)
-        if resolved and isinstance(parsed, ThinkerAction):
-            outcome.train = self._accept_train(parsed, cycle=cycle, rnd=rnd, real_parent_cfg=real_parent_cfg, best_cfg=best_cfg)
-            return True
+            parsed = parse_thinker_turn(raw, parent_config=parent_cfg)
+
+            err_msg: str | None = None
+            err_kind: str | None = None
+            resolved = False
+            if isinstance(parsed, ParseError):
+                err_msg, err_kind, label = parsed.message, parsed.kind, f"error:{parsed.kind}"
+            elif parsed.kind != "train":
+                err_msg, err_kind, label = f"forced train prefill yielded {parsed.kind}", f"unexpected_{parsed.kind}", f"rejected:{parsed.kind}"
+            elif config_signature(parsed.config) in prior_configs:
+                err_msg = f"config repeats the parent or an earlier config in this run ({json.dumps(parsed.config, sort_keys=True)})."
+                err_kind, label = "repeat_config", "rejected:repeat_config"
+            else:
+                resolved, label = True, "train"
+
+            sft_comp = f"{seed_reasoning}\n{raw}".strip() if seed_reasoning else raw
+            outcome.turns.append(
+                self._thinker_turn(
+                    rnd,
+                    parsed.reasoning,
+                    raw,
+                    prompt=cont_prompt,
+                    action=parsed.raw_action if isinstance(parsed, ThinkerAction) else "",
+                    parsed_action=parsed.kind if resolved and isinstance(parsed, ThinkerAction) else None,
+                    error_kind=err_kind,
+                    error=err_msg,
+                    event="forced_prefill",
+                    prefill=prefill,
+                    trigger=trigger,
+                    sft_prompt=base_prompt,
+                    sft_completion=sft_comp,
+                )
+            )
+            print(f"[c{cycle} r{rnd}] prefill forced ({trigger}, {prefill!r}) -> {label}", flush=True)
+            if resolved and isinstance(parsed, ThinkerAction):
+                outcome.train = self._accept_train(parsed, cycle=cycle, rnd=rnd, real_parent_cfg=real_parent_cfg, best_cfg=best_cfg)
+                return True
 
         outcome.turns.append(
             self._thinker_turn(
@@ -365,6 +381,7 @@ class Harness:
         )
         print(f"[c{cycle} r{rnd}] prefill forced ({trigger}) -> fallback ACTION: done", flush=True)
         outcome.done = True
+        outcome.forced_fallback = True
         return True
 
     def research(self, cycle: int) -> ResearchOutcome:
@@ -377,6 +394,7 @@ class Harness:
         seen_calls: set[tuple[str, str]] = set()
         last_req_sig: tuple[str, str] | None = None
         consecutive_parse_errors = 0
+        consecutive_repeat_blocks = 0
         forced_on_errors = False
         force_kw = dict(parent_cfg=parent_cfg, real_parent_cfg=real_parent_cfg, best_cfg=best_cfg, prior_configs=prior_configs)
 
@@ -399,6 +417,7 @@ class Harness:
             if isinstance(parsed, ParseError):
                 outcome.parse_errors += 1
                 consecutive_parse_errors += 1
+                consecutive_repeat_blocks = 0
                 outcome.turns.append(
                     self._thinker_turn(rnd, parsed.reasoning, raw, prompt=used_prompt, error_kind=parsed.kind, error=parsed.message, **meta)
                 )
@@ -418,6 +437,7 @@ class Harness:
             consecutive_parse_errors = 0
 
             if parsed.kind == "train" and config_signature(parsed.config) in prior_configs:
+                consecutive_repeat_blocks = 0
                 err_msg = (
                     f"config repeats the parent or an earlier config in this run ({json.dumps(parsed.config, sort_keys=True)}). "
                     "Change at least one config key (lr, steps, hidden, layers, heads, seq_len, or batch) and emit ACTION: train again."
@@ -450,6 +470,7 @@ class Harness:
             # Consecutive identical tool/code request guard.
             req_sig = (parsed.kind, " ".join(parsed.request.lower().split()))
             if req_sig == last_req_sig:
+                consecutive_repeat_blocks += 1
                 outcome.turns.append(
                     {
                         "role": "harness",
@@ -457,6 +478,11 @@ class Harness:
                         "error": f"repeated {parsed.kind} request; use the earlier result or choose a different action",
                     }
                 )
+                if consecutive_repeat_blocks >= 2:
+                    self._force_train_or_done(
+                        ctx, outcome, cycle=cycle, rnd=rnd, seed_reasoning=parsed.reasoning, trigger=f"repeat_blocks={consecutive_repeat_blocks}", **force_kw
+                    )
+                    break
                 continue
             last_req_sig = req_sig
 
@@ -470,10 +496,20 @@ class Harness:
                         }
                     )
                     continue
-                self._run_tool_turn(cycle, rnd, parsed.request, ctx, outcome, seen_calls)
+                blocked = self._run_tool_turn(cycle, rnd, parsed.request, ctx, outcome, seen_calls)
+                if blocked:
+                    consecutive_repeat_blocks += 1
+                    if consecutive_repeat_blocks >= 2:
+                        self._force_train_or_done(
+                            ctx, outcome, cycle=cycle, rnd=rnd, seed_reasoning=parsed.reasoning, trigger=f"repeat_blocks={consecutive_repeat_blocks}", **force_kw
+                        )
+                        break
+                else:
+                    consecutive_repeat_blocks = 0
                 continue
 
             if parsed.kind == "code":
+                consecutive_repeat_blocks = 0
                 self._run_code_turn(cycle, rnd, parsed.request, ctx, outcome, seen_calls)
                 continue
 
@@ -487,7 +523,7 @@ class Harness:
         ctx: dict[str, Any],
         outcome: ResearchOutcome,
         seen_calls: set[tuple[str, str]],
-    ) -> None:
+    ) -> bool:
         prompt = tooler_prompt(request, ctx, outcome.turns)
         raw = self.roles.generate("tooler", prompt, max_new_tokens=384)
         parsed = parse_tool_call(raw)
@@ -501,7 +537,7 @@ class Harness:
                     "error": "tooler reply was not a valid tool call JSON; rephrase request or try another action",
                 }
             )
-            return
+            return False
 
         name, args = parsed
         call_key = canonical_call_key(name, args)
@@ -517,7 +553,7 @@ class Harness:
                 }
             )
             print(f"[c{cycle} r{rnd}] tooler -> {name} blocked (repeat guard)", flush=True)
-            return
+            return True
 
         result = call_tool(self, name, args)
         outcome.tool_calls += 1
@@ -536,6 +572,7 @@ class Harness:
             }
         )
         print(f"[c{cycle} r{rnd}] tooler -> {name} ok={result.get('ok')}", flush=True)
+        return False
 
     def _run_code_turn(
         self,
@@ -666,7 +703,12 @@ class Harness:
             res = self.research(cycle)
 
             if res.train is None:
-                verdict = "done without training" if res.done else (res.error or "no valid train action")
+                if res.forced_fallback:
+                    verdict = "forced fallback done (no valid train action)"
+                elif res.done:
+                    verdict = "done without training"
+                else:
+                    verdict = res.error or "no valid train action"
                 rec = self.corpus.append(
                     {
                         "run_id": self.run_id,
@@ -687,13 +729,14 @@ class Harness:
                         "cycle": cycle,
                         "record_id": rec["id"],
                         "trained": False,
+                        "forced_fallback": res.forced_fallback,
                         "tool_calls": res.tool_calls,
                         "code_runs": res.code_runs,
                         "verdict": verdict,
                     }
                 )
                 self._save_state(cycle, history)
-                if res.done:
+                if res.done and not res.forced_fallback:
                     break
                 continue
 
