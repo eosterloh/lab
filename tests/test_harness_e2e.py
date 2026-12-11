@@ -175,8 +175,8 @@ def test_repeat_guard_blocks_duplicate_tool_calls_but_allows_read_after_write(cf
         thinker=[
             "Check episodes.\nACTION: tool list episodes",
             "Repeat same request.\nACTION: tool list episodes",
-            "Ask differently for same underlying tool.\nACTION: tool show me episodes again",
             "Write a scratch file.\nACTION: tool write scratch.txt",
+            "Ask differently for same underlying tool.\nACTION: tool show me episodes again",
             "Read scratch file.\nACTION: tool read scratch.txt",
             "Overwrite scratch file.\nACTION: tool update scratch.txt",
             "Read scratch file after write.\nACTION: tool read scratch.txt again",
@@ -184,8 +184,8 @@ def test_repeat_guard_blocks_duplicate_tool_calls_but_allows_read_after_write(cf
         ],
         tooler=[
             '{"tool": "list_episodes", "args": {"n": 5}}',
-            '{"tool": "list_episodes", "args": {"n": 5}}',
             '{"tool": "write_file", "args": {"path": "scratch.txt", "content": "v1"}}',
+            '{"tool": "list_episodes", "args": {"n": 5}}',
             '{"tool": "read_file", "args": {"path": "scratch.txt"}}',
             '{"tool": "write_file", "args": {"path": "scratch.txt", "content": "v2"}}',
             '{"tool": "read_file", "args": {"path": "scratch.txt"}}',
@@ -502,4 +502,149 @@ def test_from_scratch_smaller_model_or_fewer_steps_warns_without_blocking(cfg: L
     assert f"confirm_ppl={result['cycles'][0]['confirm_ppl']}" in c3_prompt and "hidden=32" in c3_prompt
     assert f"confirm_ppl={c2['confirm_ppl']}" in c3_prompt and "hidden=16" in c3_prompt
     assert "warning: from-scratch proposal shrinks model" in c3_prompt
+
+
+def test_corpus_seeds_fall_back_to_legacy_and_drop_explicit_foreign_suite(cfg: LabConfig) -> None:
+    h = Harness(cfg, Roles.scripted([]))
+    # Untagged legacy seed (no eval_suite_id / eval_suite_version) + explicitly foreign suite.
+    h.corpus.append(
+        {
+            "run_id": "legacy-seed",
+            "cycle": 1,
+            "hypothesis": "lower lr 0.0005 improved steps",
+            "reasoning": "Legacy run notes.",
+            "config": {"lr": 0.0005, "steps": 64, "hidden": 32, "layers": 1, "heads": 1, "seq_len": 32, "batch": 8},
+            "eval": {"confirm_ppl": 14.0067, "confirm_source": "frozen_holdout"},
+            "verdict": "win",
+        }
+    )
+    h.corpus.append(
+        {
+            "run_id": "foreign-suite",
+            "cycle": 1,
+            "hypothesis": "foreign suite improved lr steps",
+            "reasoning": "Different eval suite.",
+            "config": {"lr": 0.002, "steps": 64, "hidden": 32, "layers": 1, "heads": 1, "seq_len": 32, "batch": 8},
+            "eval": {"confirm_ppl": 9.99, "confirm_source": "frozen_holdout", "suite_id": "other_v0", "suite_version": 0},
+            "verdict": "win",
+        }
+    )
+    ctx = h.context(1)
+    seeds = ctx["corpus_seeds"]
+    assert len(seeds) <= 360
+    assert "[legacy] legacy-seed:" in seeds and "lr=0.0005" in seeds
+    # Raw foreign ppl must not leak, and explicitly different suite is dropped.
+    assert "14.0067" not in seeds
+    assert "foreign-suite" not in seeds and "9.99" not in seeds
+    assert ctx["last_eval"] is None
+
+
+def test_repeat_loop_triggers_open_config_prefill_and_forced_fallback_does_not_abort_run(cfg: LabConfig, capsys) -> None:
+    pytest.importorskip("torch")
+    cfg.max_rounds = 12
+    c2_cfg = {"lr": 0.0015, "steps": 2, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
+    roles = Roles.scripted(
+        thinker=[
+            # Cycle 1: 1 valid tool + 2 repeated blocked tool calls -> forces train on round 3 (not round 12!).
+            "Check episodes.\nACTION: tool list episodes",
+            "Again.\nACTION: tool list episodes",
+            "Again.\nACTION: tool list episodes",
+            # Attempt 1 (_TRAIN_PREFILL): closes JSON without "config" (Spark run e failure).
+            'list_episodes"}',
+            # Attempt 2 (_CONFIG_PREFILL): also broken -> falls back to ACTION: done (must NOT abort cycle 2!).
+            "broken ```",
+            # Cycle 2: repeats blocked tool twice -> attempt 1 closes without config, attempt 2 (_CONFIG_PREFILL) succeeds!
+            "Check episodes c2.\nACTION: tool list episodes",
+            "Again c2.\nACTION: tool list episodes",
+            "Again c2.\nACTION: tool list episodes",
+            'list_episodes"}',
+            json.dumps(c2_cfg)[1:] + "}",
+        ],
+        tooler=['{"tool": "list_episodes", "args": {"n": 5}}'] * 2,
+    )
+    h = Harness(cfg, roles)
+    result = h.run(max_cycles=2)
+    out = capsys.readouterr().out
+
+    assert len(result["cycles"]) == 2
+    assert result["cycles"][0]["trained"] is False and result["cycles"][0]["forced_fallback"] is True
+    assert result["cycles"][1]["trained"] is True and result["cycles"][1]["config"] == c2_cfg
+    assert result["completed_cycles"] == 1
+    assert "prefill forced (repeat_blocks=2" in out
+    assert "fallback ACTION: done" in out
+    assert 'ACTION: train {"hypothesis": "explore new training config", "config": {' in roles.thinker.prefills
+
+
+def test_export_thinker_sft_excludes_blocked_turns_and_filters_only_improved(cfg: LabConfig, tmp_path: Path) -> None:
+    from scripts.export_thinker_sft import export_sft
+
+    h = Harness(cfg, Roles.scripted([]))
+    # Cycle 1 (baseline, ppl=20.0): valid tool + repeat-blocked tool (harness error) + tooler repeat block + train.
+    h.corpus.append(
+        {
+            "run_id": "r1",
+            "cycle": 1,
+            "hypothesis": "baseline",
+            "config": {"lr": 0.002, "steps": 4, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2},
+            "eval": {"confirm_ppl": 20.0, "confirm_source": "frozen_holdout", "suite_id": "core", "suite_version": 1},
+            "train": {"status": "succeeded"},
+            "turns": [
+                {"role": "thinker", "round": 1, "prompt": "p1", "raw": "ok1\nACTION: tool list episodes", "parsed_action": "tool", "error_kind": None},
+                {"role": "tooler", "round": 1, "tool": "list_episodes", "ok": True, "output": {"episodes": []}},
+                {"role": "thinker", "round": 2, "prompt": "p2", "raw": "dup\nACTION: tool list episodes", "parsed_action": "tool", "error_kind": None},
+                {"role": "harness", "round": 2, "error": "repeated tool request; use the earlier result"},
+                {"role": "thinker", "round": 3, "prompt": "p3", "raw": "dup2\nACTION: tool show episodes", "parsed_action": "tool", "error_kind": None},
+                {"role": "tooler", "round": 3, "tool": "list_episodes", "ok": False, "error": "repeated tool call list_episodes"},
+                {"role": "thinker", "round": 4, "prompt": "p4", "raw": 'train\nACTION: train {"hypothesis":"base","config":{"lr":0.002}}', "parsed_action": "train", "error_kind": None},
+            ],
+        }
+    )
+    # Cycle 2 (improved over parent 20.0 -> 15.0): valid tool + train.
+    h.corpus.append(
+        {
+            "run_id": "r1",
+            "cycle": 2,
+            "hypothesis": "improved",
+            "parent_confirm_ppl": 20.0,
+            "config": {"lr": 0.001, "steps": 4, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2},
+            "eval": {"confirm_ppl": 15.0, "confirm_source": "frozen_holdout", "suite_id": "core", "suite_version": 1},
+            "train": {"status": "succeeded"},
+            "turns": [
+                {"role": "thinker", "round": 1, "prompt": "p5", "raw": "ok2\nACTION: tool search corpus", "parsed_action": "tool", "error_kind": None},
+                {"role": "tooler", "round": 1, "tool": "search_corpus", "ok": True, "output": {"hits": []}},
+                {"role": "thinker", "round": 2, "prompt": "p6", "raw": 'train2\nACTION: train {"hypothesis":"imp","config":{"lr":0.001}}', "parsed_action": "train", "error_kind": None},
+            ],
+        }
+    )
+    # Cycle 3 (regressed 15.0 -> 25.0): valid tool + train.
+    h.corpus.append(
+        {
+            "run_id": "r1",
+            "cycle": 3,
+            "hypothesis": "regressed",
+            "parent_confirm_ppl": 15.0,
+            "config": {"lr": 0.01, "steps": 4, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2},
+            "eval": {"confirm_ppl": 25.0, "confirm_source": "frozen_holdout", "suite_id": "core", "suite_version": 1},
+            "train": {"status": "succeeded"},
+            "turns": [
+                {"role": "thinker", "round": 1, "prompt": "p7", "raw": "ok3\nACTION: tool read log", "parsed_action": "tool", "error_kind": None},
+                {"role": "tooler", "round": 1, "tool": "read_train_log", "ok": True, "output": {"lines": []}},
+                {"role": "thinker", "round": 2, "prompt": "p8", "raw": 'train3\nACTION: train {"hypothesis":"reg","config":{"lr":0.01}}', "parsed_action": "train", "error_kind": None},
+            ],
+        }
+    )
+
+    all_out = tmp_path / "all.jsonl"
+    counts_all = export_sft([cfg.corpus_path], all_out, only_improved=False)
+    rows_all = [json.loads(line) for line in all_out.read_text(encoding="utf-8").splitlines()]
+    # Both blocked turns (p2, p3) must be excluded -> 6 valid turns left across cycles 1-3.
+    assert counts_all["exported"] == 6
+    assert [r["prompt"] for r in rows_all] == ["p1", "p4", "p5", "p6", "p7", "p8"]
+
+    imp_out = tmp_path / "improved.jsonl"
+    counts_imp = export_sft([cfg.corpus_path], imp_out, only_improved=True)
+    rows_imp = [json.loads(line) for line in imp_out.read_text(encoding="utf-8").splitlines()]
+    # Only cycle 2 (improved_on_parent=True) turns exported -> p5 and p6 only!
+    assert counts_imp["exported"] == 2 and counts_imp["improved"] == 1
+    assert [r["prompt"] for r in rows_imp] == ["p5", "p6"]
 
