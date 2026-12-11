@@ -19,10 +19,12 @@ MUTATING_TOOLS = frozenset({"write_file", "run_python", "write_and_run", "prefet
 
 TOOL_SPECS: dict[str, tuple[str, str]] = {
     "search_corpus": (
-        "{query: str, limit?: int, max_per_run?: int, only_holdout?: bool}",
+        "{query: str, k?: int, limit?: int, max_per_run?: int, only_holdout?: bool}",
         "BM25 search over past reasoning, training results, and holdout evals",
     ),
     "read_record": ("{id: str}", "read a full corpus record in thinker format"),
+    "list_episodes": ("{n?: int, query?: str}", "past train+eval episodes (id, confirm_ppl, title)"),
+    "read_episode": ("{id: str}", "full episode card: config, metrics, verdict"),
     "list_recent": ("{n?: int}", "recent cycle records + best confirm_ppl"),
     "read_train_log": ("{job_id?: str, tail?: int}", "job metrics + train.log tail"),
     "read_checkpoint_meta": ("{path?: str}", "config, param count, tensor keys of a .pt under run_dir"),
@@ -71,7 +73,7 @@ def tool_catalog() -> str:
 
 def _search_corpus(h: Any, args: Args) -> dict[str, Any]:
     query = str(args.get("query") or "")
-    limit = _int_arg(args, "limit", 8, lo=1, hi=30)
+    limit = _int_arg(args, "limit" if "limit" in args else "k", 8, lo=1, hi=30)
     max_per_run = _int_arg(args, "max_per_run", 2, lo=1, hi=20)
     only_holdout = bool(args.get("only_holdout", False))
     hits = h.corpus.search(query, limit=limit, max_per_run=max_per_run, only_holdout=only_holdout)
@@ -84,17 +86,92 @@ def _read_record(h: Any, args: Args) -> dict[str, Any]:
         return _err("id is required")
     rec = h.corpus.get(rec_id)
     if rec is None:
-        return _err(f"unknown record {rec_id!r}")
+        avail = [r["id"] for r in h.corpus.recent(6)]
+        return _err(f"unknown record {rec_id!r}; recent valid ids: {avail}")
     return _ok(
         id=rec["id"],
         run_id=rec["run_id"],
         cycle=rec["cycle"],
         hypothesis=rec.get("hypothesis"),
         config=rec.get("config"),
+        inherited_config=rec.get("inherited_config"),
+        warnings=rec.get("warnings"),
         train=rec.get("train"),
         eval=rec.get("eval"),
         verdict=rec.get("verdict"),
         text=rec.get("text", "")[:6000],
+    )
+
+
+def _list_episodes(h: Any, args: Args) -> dict[str, Any]:
+    n = _int_arg(args, "n", 12, lo=1, hi=50)
+    query = str(args.get("query") or "").strip()
+    if query:
+        hits = h.corpus.search(query, limit=n)
+        episodes = [
+            {
+                "id": r["id"],
+                "run_id": r["run_id"],
+                "cycle": r["cycle"],
+                "title": r.get("hypothesis") or r.get("verdict") or "",
+                "config": r.get("config"),
+                "confirm_ppl": r.get("confirm_ppl"),
+                "confirm_source": r.get("confirm_source"),
+                "verdict": r.get("verdict"),
+            }
+            for r in hits
+        ]
+    else:
+        rows = h.corpus.recent(n)
+        episodes = [
+            {
+                "id": r["id"],
+                "run_id": r["run_id"],
+                "cycle": r["cycle"],
+                "title": r.get("hypothesis") or r.get("verdict") or "",
+                "config": r.get("config"),
+                "confirm_ppl": (r.get("eval") or {}).get("confirm_ppl"),
+                "confirm_source": (r.get("eval") or {}).get("confirm_source"),
+                "status": (r.get("train") or {}).get("status"),
+                "verdict": r.get("verdict"),
+            }
+            for r in rows
+        ]
+    best = h.corpus.best_holdout(run_id=h.run_id) or h.corpus.best_holdout()
+    best_summary = (
+        {
+            "id": best["id"],
+            "run_id": best["run_id"],
+            "cycle": best["cycle"],
+            "confirm_ppl": (best.get("eval") or {}).get("confirm_ppl"),
+            "config": best.get("config"),
+        }
+        if best is not None
+        else None
+    )
+    return _ok(episodes=episodes, best=best_summary, total=h.corpus.count())
+
+
+def _read_episode(h: Any, args: Args) -> dict[str, Any]:
+    ep_id = str(args.get("id") or "").strip()
+    if not ep_id:
+        return _err("id is required")
+    rec = h.corpus.get(ep_id)
+    if rec is None:
+        avail = [r["id"] for r in h.corpus.recent(6)]
+        return _err(f"unknown episode {ep_id!r}; recent valid ids: {avail}")
+    return _ok(
+        id=rec["id"],
+        run_id=rec["run_id"],
+        cycle=rec["cycle"],
+        hypothesis=rec.get("hypothesis"),
+        config=rec.get("config"),
+        inherited_config=rec.get("inherited_config"),
+        warnings=rec.get("warnings"),
+        train=rec.get("train"),
+        eval=rec.get("eval"),
+        verdict=rec.get("verdict"),
+        card=rec.get("text", "")[:6000],
     )
 
 
@@ -254,6 +331,8 @@ def _write_and_run(h: Any, args: Args) -> dict[str, Any]:
 TOOLS: dict[str, Handler] = {
     "search_corpus": _search_corpus,
     "read_record": _read_record,
+    "list_episodes": _list_episodes,
+    "read_episode": _read_episode,
     "list_recent": _list_recent,
     "read_train_log": _read_train_log,
     "read_checkpoint_meta": _read_checkpoint_meta,

@@ -36,8 +36,12 @@ def format_thinker_record(record: dict[str, Any]) -> str:
     ]
     if cfg:
         lines.append(f"config: {json.dumps(cfg, sort_keys=True)}")
+    if record.get("inherited_config"):
+        lines.append(f"inherited: {json.dumps(record['inherited_config'], sort_keys=True)}")
     if sources:
         lines.append(f"sources: {json.dumps(sources)}")
+    for warn in record.get("warnings") or []:
+        lines.append(f"WARNING: {warn}")
     lines.append("")
 
     turns = record.get("turns") or []

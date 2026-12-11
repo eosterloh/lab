@@ -19,13 +19,13 @@ The **thinker** reasons in free text and ends each turn with one action line:
 
 ## Role Checkpoints
 
-By default each role resolves from `~/pt/roles/<role>/best.pt` (`LAB_ROLES_DIR`, default `~/pt/roles`). Override per role via CLI flags (`--thinker`, `--tooler`, `--coder`) or env vars (`LAB_THINKER_CKPT`, `LAB_TOOLER_CKPT`, `LAB_CODER_CKPT`). If your `~/pt` checkpoint uses a custom model class, export `load_role(ckpt_path, role=..., device=...)` and set `LAB_ROLE_LOADER=module:load_role` (or place `role_loader.py` in `~/pt/`).
+By default each role resolves from `~/pt/roles/<role>/best.pt` (`LAB_ROLES_DIR`, default `~/pt/roles`). Override per role via CLI flags (`--thinker`, `--tooler`, `--coder`) or env vars (`LAB_THINKER_CKPT`, `LAB_TOOLER_CKPT`, `LAB_CODER_CKPT`). Checkpoints with `config.model` (`slm270` format: RoPE rotate-half, GQA, QK-norm, fused `gate_up`, tied head) load directly via `lab/slm_loader.py` with no `LAB_ROLE_LOADER` required.
 
 For offline tests and dry runs, pass `--scripted-roles roles.json` (`{"thinker": [...], "tooler": [...], "coder": [...]}`).
 
 ## Searchable Memory Corpus
 
-Every cycle writes a record to `corpus.jsonl` in the thinker's free-text + `ACTION:`/`OBSERVATION:`/`RESULT:` format and indexes it in `corpus.sqlite` (SQLite FTS5/BM25). During research, the thinker queries past experiments via `search_corpus`, `read_record`, and `list_recent`. Search boosts records that contain reasoning and frozen-holdout evals, and caps hits per `run_id` (`max_per_run`, default 2) so bulk records from one run never dominate.
+Every cycle writes a record to `corpus.jsonl` in the thinker's free-text + `ACTION:`/`OBSERVATION:`/`RESULT:` format and indexes it in `corpus.sqlite` (SQLite FTS5/BM25). During research, the thinker queries past experiments via `search_corpus`, `read_record`, `list_episodes`, `read_episode`, and `list_recent`. Search boosts records that contain reasoning and frozen-holdout evals, and caps hits per `run_id` (`max_per_run`, default 2) so bulk records from one run never dominate. Seed from legacy `lab-corpus/records.jsonl` with `python scripts/seed_corpus.py --src ... --dst ~/data/lab/corpus.jsonl`.
 
 ## Deterministic Training & Frozen Eval
 

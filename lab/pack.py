@@ -14,9 +14,29 @@ LAB_OPTIONAL_CONFIG_KEYS = ("seed",)
 LAB_CONFIG_KEYS = LAB_REQUIRED_CONFIG_KEYS + LAB_OPTIONAL_CONFIG_KEYS
 _INT_KEYS = frozenset({"steps", "hidden", "layers", "heads", "seq_len", "batch", "seed"})
 
+BASE_LAB_CONFIG: dict[str, Any] = {
+    "lr": 0.001,
+    "steps": 64,
+    "hidden": 32,
+    "layers": 1,
+    "heads": 1,
+    "seq_len": 32,
+    "batch": 8,
+}
+
+
+def config_signature(cfg: dict[str, Any]) -> tuple[tuple[str, Any], ...]:
+    """Canonical comparable key over the 7 training config fields (ignores seed)."""
+    out: list[tuple[str, Any]] = []
+    for k in LAB_REQUIRED_CONFIG_KEYS:
+        if k in cfg and cfg[k] is not None:
+            v = cfg[k]
+            out.append((k, round(float(v), 12) if k == "lr" else int(v)))
+    return tuple(out)
+
 
 def _parse_number(key: str, raw: Any) -> tuple[int | float, str | None]:
-    """Parse a required numeric config value. Coerces numeric strings visibly; rejects everything else."""
+    """Parse a numeric config value. Coerces numeric strings visibly; rejects everything else."""
     if isinstance(raw, bool) or raw is None:
         raise ValueError(f"config.{key} must be a number, got {raw!r}")
     repaired: str | None = None
@@ -47,12 +67,7 @@ def _parse_number(key: str, raw: Any) -> tuple[int | float, str | None]:
 
 
 def validate_lab_config(raw: Any) -> tuple[dict[str, Any], dict[str, str]]:
-    """Strictly validate a lab trainer config without silently defaulting any key.
-
-    Returns ``(normalized_config, repairs)`` where ``repairs`` records any
-    visible string->number coercions. Raises ``ValueError`` with every error
-    collected together if keys are missing, unknown, or out of range.
-    """
+    """Strictly validate a complete lab trainer config without silently defaulting any key."""
     if not isinstance(raw, dict) or not raw:
         raise ValueError(
             "config must be a non-empty JSON object with keys: "
@@ -104,6 +119,34 @@ def validate_lab_config(raw: Any) -> tuple[dict[str, Any], dict[str, str]]:
     return out, repairs
 
 
+def resolve_lab_config(
+    raw: Any, parent_config: dict[str, Any] | None = None
+) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
+    """Validate a train config; when parent_config is given, visibly fill omitted keys from it.
+
+    Invalid values (None, bad types, unknown keys, out-of-range) still raise ValueError.
+    Returns ``(normalized_config, repairs, inherited)``.
+    """
+    if parent_config is None:
+        cfg, repairs = validate_lab_config(raw)
+        return cfg, repairs, {}
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(
+            "config must be a non-empty JSON object specifying at least one key to change "
+            f"(keys: {', '.join(LAB_REQUIRED_CONFIG_KEYS)})"
+        )
+    merged: dict[str, Any] = dict(raw)
+    inherited: dict[str, Any] = {}
+    # Only fill keys completely absent from raw; explicit null/bad values stay in merged to fail validation.
+    for key in LAB_REQUIRED_CONFIG_KEYS:
+        if key not in raw:
+            val = parent_config.get(key, BASE_LAB_CONFIG[key])
+            merged[key] = val
+            inherited[key] = val
+    cfg, repairs = validate_lab_config(merged)
+    return cfg, repairs, inherited
+
+
 @dataclass
 class Budgets:
     max_hours: float = 0.05
@@ -127,6 +170,7 @@ class ArtifactPack:
     eval_suite_version: int
     parent_checkpoint: str
     budgets: Budgets = field(default_factory=Budgets)
+    cycle: int = 0
 
     def validate(self) -> None:
         if not self.hypothesis.strip():
@@ -151,7 +195,7 @@ class ArtifactPack:
             self.config = normalized
 
     def canonical(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "hypothesis": self.hypothesis.strip(),
             "trainer": self.trainer,
             "config": self.config,
@@ -161,6 +205,9 @@ class ArtifactPack:
             "parent_checkpoint": self.parent_checkpoint,
             "budgets": asdict(self.budgets),
         }
+        if self.cycle:
+            out["cycle"] = int(self.cycle)
+        return out
 
     def digest(self) -> str:
         blob = json.dumps(self.canonical(), sort_keys=True, separators=(",", ":"))
@@ -170,6 +217,7 @@ class ArtifactPack:
     def from_dict(cls, data: dict[str, Any]) -> ArtifactPack:
         raw = dict(data)
         budgets = raw.pop("budgets", {}) or {}
+        cycle = int(raw.pop("cycle", 0) or 0)
         extra = set(raw) - {
             "hypothesis",
             "trainer",
@@ -194,6 +242,7 @@ class ArtifactPack:
                 max_tokens=budgets.get("max_tokens"),
                 max_steps=budgets.get("max_steps"),
             ),
+            cycle=cycle,
         )
         pack.validate()
         return pack

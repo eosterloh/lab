@@ -6,8 +6,8 @@ Thinker replies are free-text reasoning ending with one action line:
   ACTION: train {"hypothesis": "...", "config": {...}, "sources": [...]}
   ACTION: done
 
-Never silently default a train config: truncated JSON, missing keys, or bad
-values return a specific ParseError that is fed back to the thinker.
+Truncated JSON, unknown keys, or invalid values return a ParseError back to the
+thinker. Partial train configs inherit omitted keys visibly from parent_config.
 """
 
 from __future__ import annotations
@@ -19,13 +19,24 @@ import re
 from typing import Any
 
 from lab.data_cache import DEFAULT_MIX
-from lab.pack import LAB_REQUIRED_CONFIG_KEYS, validate_lab_config
+from lab.pack import LAB_REQUIRED_CONFIG_KEYS, resolve_lab_config
 
 _SPECIAL_TOKENS = ("<|im_end|>", "<|im_start|>", "<|endoftext|>", "</s>")
 _ACTION_LINE = re.compile(r"(?mi)^[ \t]*ACTION[ \t]*:[ \t]*(.*)$")
 _TEXT_PLACEHOLDER = re.compile(r"<[A-Za-z_][A-Za-z0-9_ ]{0,24}>")
 _PY_FENCE = re.compile(r"```(?:python|py)\s*\n(.*?)```", re.DOTALL)
 _ANY_FENCE = re.compile(r"```[a-zA-Z0-9_-]*\s*\n(.*?)```", re.DOTALL)
+
+_NUM = r"([0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)"
+_KEY_ALIASES: dict[str, str] = {
+    "lr": r"(?:config\.)?(?:lr|learning[_\s]+rate)",
+    "steps": r"(?:config\.)?steps",
+    "hidden": r"(?:config\.)?hidden(?:_size)?",
+    "layers": r"(?:config\.)?layers",
+    "heads": r"(?:config\.)?heads",
+    "seq_len": r"(?:config\.)?seq[_\s]?len",
+    "batch": r"(?:config\.)?batch(?:[_\s]+size)?",
+}
 
 
 def _strip_special(text: str) -> str:
@@ -78,6 +89,49 @@ def _extract_balanced_json(blob: str) -> tuple[dict[str, Any] | None, str | None
     return data, None
 
 
+def check_hypothesis_config_mismatch(hypothesis: str, config: dict[str, Any]) -> list[str]:
+    """Return warnings when the hypothesis names a target config value that config does not set."""
+    if not hypothesis or not config:
+        return []
+    warnings: list[str] = []
+    for key, alias in _KEY_ALIASES.items():
+        if key not in config or not isinstance(config[key], (int, float)):
+            continue
+        actual = float(config[key])
+        target: float | None = None
+
+        # 1. Explicit transition arrow(s), e.g. "lr 0.001->0.0005" or "config.lr -> 0.001 -> 0.0005".
+        m_arrow = re.search(
+            rf"\b{alias}\b[^,;\n]{{0,24}}?(?:\s*(?:->|→)\s*{_NUM})+",
+            hypothesis,
+            re.IGNORECASE,
+        )
+        if m_arrow:
+            nums = re.findall(rf"(?:->|→)\s*{_NUM}", m_arrow.group(0))
+            if nums:
+                target = float(nums[-1])
+
+        # 2. Phrase "from <old> to <new>" or "<key> to <new>".
+        if target is None:
+            m_to = re.search(
+                rf"\b{alias}\b(?:\s+from\s+{_NUM})?\s+to\s+{_NUM}\b",
+                hypothesis,
+                re.IGNORECASE,
+            )
+            if m_to:
+                target = float(m_to.group(2))
+
+        # 3. Direct assignment "<key>=<num>" or "<key>: <num>" or "<key> <num>".
+        if target is None:
+            m_eq = re.search(rf"\b{alias}\s*(?:=|:|\s)\s*{_NUM}\b", hypothesis, re.IGNORECASE)
+            if m_eq:
+                target = float(m_eq.group(1))
+
+        if target is not None and abs(actual - target) > max(1e-9, 1e-6 * abs(target)):
+            warnings.append(f"hypothesis names {key}={target:g}, but config.{key}={actual:g}")
+    return warnings
+
+
 @dataclass
 class ParseError:
     kind: str
@@ -94,25 +148,28 @@ class ThinkerAction:
     config: dict[str, Any] = field(default_factory=dict)
     sources: list[str] = field(default_factory=list)
     repairs: dict[str, str] = field(default_factory=dict)
+    inherited: dict[str, Any] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
     raw_action: str = ""
 
 
-def _parse_train_payload(payload: str, reasoning: str) -> ThinkerAction | ParseError:
+def _parse_train_payload(
+    payload: str, reasoning: str, parent_config: dict[str, Any] | None = None
+) -> ThinkerAction | ParseError:
     data, err = _extract_balanced_json(payload)
     if err is not None or data is None:
         return ParseError(
             kind="truncated_json" if err and "truncated" in err else "invalid_json",
             message=(
                 f"parse error in ACTION: train: {err}. "
-                'Emit valid JSON: ACTION: train {"hypothesis": "...", "config": '
-                '{"lr": ..., "steps": ..., "hidden": ..., "layers": ..., "heads": ..., "seq_len": ..., "batch": ...}, '
-                '"sources": [...]}'
+                'Emit valid JSON: ACTION: train {"hypothesis": "...", "config": {...}}'
             ),
             reasoning=reasoning,
         )
 
     errors: list[str] = []
     repairs: dict[str, str] = {}
+    inherited: dict[str, Any] = {}
 
     hypothesis = str(data.get("hypothesis") or "").strip()
     if not hypothesis:
@@ -125,7 +182,7 @@ def _parse_train_payload(payload: str, reasoning: str) -> ThinkerAction | ParseE
     raw_cfg = data.get("config")
     config: dict[str, Any] = {}
     try:
-        config, cfg_repairs = validate_lab_config(raw_cfg)
+        config, cfg_repairs, inherited = resolve_lab_config(raw_cfg, parent_config)
         repairs.update(cfg_repairs)
     except ValueError as e:
         errors.append(str(e))
@@ -156,6 +213,7 @@ def _parse_train_payload(payload: str, reasoning: str) -> ThinkerAction | ParseE
             reasoning=reasoning,
         )
 
+    warnings = check_hypothesis_config_mismatch(hypothesis, config)
     return ThinkerAction(
         kind="train",
         reasoning=reasoning,
@@ -163,11 +221,13 @@ def _parse_train_payload(payload: str, reasoning: str) -> ThinkerAction | ParseE
         config=config,
         sources=sources,
         repairs=repairs,
+        inherited=inherited,
+        warnings=warnings,
         raw_action=f"train {json.dumps({'hypothesis': hypothesis, 'config': config, 'sources': sources}, sort_keys=True)}",
     )
 
 
-def parse_thinker_turn(raw: str) -> ThinkerAction | ParseError:
+def parse_thinker_turn(raw: str, *, parent_config: dict[str, Any] | None = None) -> ThinkerAction | ParseError:
     """Parse free-text reasoning plus final ACTION line."""
     if not isinstance(raw, str) or not raw.strip():
         return ParseError(
@@ -216,9 +276,8 @@ def parse_thinker_turn(raw: str) -> ThinkerAction | ParseError:
         return ThinkerAction(kind="done", reasoning=reasoning, request=line_arg, raw_action="done")
 
     if verb == "train":
-        # Allow both single-line and multi-line JSON after `ACTION: train`.
         payload = after_colon[len(parts[0]) :].strip()
-        return _parse_train_payload(payload, reasoning)
+        return _parse_train_payload(payload, reasoning, parent_config=parent_config)
 
     return ParseError(
         kind="unknown_action",
@@ -236,9 +295,11 @@ def parse_tool_call(raw: str) -> tuple[str, dict[str, Any]] | None:
     if err is None and isinstance(data, dict):
         name = data.get("tool") or data.get("name")
         if isinstance(name, str) and name.strip():
-            args = data.get("args") if "args" in data else data.get("arguments", {})
-            return name.strip(), dict(args) if isinstance(args, dict) else {}
-    # Fallback: compact single-line `tool_name {"arg": ...}`
+            if "args" in data or "arguments" in data:
+                args = data.get("args") if "args" in data else data.get("arguments", {})
+                return name.strip(), dict(args) if isinstance(args, dict) else {}
+            extra = {k: v for k, v in data.items() if k not in {"tool", "name"}}
+            return name.strip(), extra
     m = re.match(r"^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*(\{.*\})\s*$", cleaned, re.DOTALL)
     if m:
         obj, obj_err = _extract_balanced_json(m.group(2))
@@ -279,7 +340,6 @@ class CodeAction:
         if fence and fence.group(1).strip():
             return cls(path=default_path, content=fence.group(1), run=True)
 
-        # Accept raw valid Python source when the coder skips markdown fences.
         try:
             tree = ast.parse(cleaned)
             if tree.body:
@@ -294,6 +354,7 @@ __all__ = [
     "LAB_REQUIRED_CONFIG_KEYS",
     "ParseError",
     "ThinkerAction",
+    "check_hypothesis_config_mismatch",
     "parse_thinker_turn",
     "parse_tool_call",
 ]
