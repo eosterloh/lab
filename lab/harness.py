@@ -13,7 +13,7 @@ from lab.data_cache import DEFAULT_MIX, list_cache
 from lab.evals import install_frozen_eval, run_eval
 from lab.gpu import GpuLock
 from lab.jobs import Job, JobManager
-from lab.pack import ArtifactPack, Budgets, PackStore
+from lab.pack import ArtifactPack, BASE_LAB_CONFIG, Budgets, PackStore, config_signature
 from lab.promote import promote_eval
 from lab.prompts import coder_prompt, thinker_prompt, tooler_prompt
 from lab.protocol import CodeAction, ParseError, ThinkerAction, parse_thinker_turn, parse_tool_call
@@ -23,6 +23,7 @@ from lab.scorer import Scorer
 from lab.tools import MUTATING_TOOLS, call_tool, canonical_call_key
 
 _SANDBOX_READ_TOOLS = frozenset({"list_files", "read_file", "grep_files", "data_stats"})
+_FINAL_ROUND_NOTE = "Final round: do not call tool or code. End with ACTION: train {...} or ACTION: done.\n"
 
 
 @dataclass
@@ -113,10 +114,29 @@ class Harness:
                 return str(raw)
         return None
 
+    def _run_trained_records(self) -> list[dict[str, Any]]:
+        rows = self.corpus.recent(500, run_id=self.run_id)
+        return [r for r in rows if r.get("kind") == "cycle" and isinstance(r.get("config"), dict) and r["config"]]
+
+    def _parent_config(self) -> dict[str, Any] | None:
+        trained = self._run_trained_records()
+        if trained:
+            return dict(trained[0]["config"])
+        return None
+
+    def _prior_config_keys(self) -> set[tuple[tuple[str, Any], ...]]:
+        keys: set[tuple[tuple[str, Any], ...]] = set()
+        for r in self._run_trained_records():
+            sig = config_signature(r["config"])
+            if sig:
+                keys.add(sig)
+        return keys
+
     def context(self, cycle: int) -> dict[str, Any]:
-        recent = self.corpus.recent(4, run_id=self.run_id)
+        recent = list(reversed(self.corpus.recent(6, run_id=self.run_id)))
         best = self.corpus.best_holdout(run_id=self.run_id)
         best_all = self.corpus.best_holdout()
+        parent_cfg = self._parent_config()
         cache = list_cache(self.cfg.data_cache_dir)
         ctx: dict[str, Any] = {
             "run_id": self.run_id,
@@ -124,12 +144,16 @@ class Harness:
             "last_checkpoint": self.last_checkpoint(),
             "subject_checkpoint": self.cfg.subject_checkpoint,
             "corpus_total_records": self.corpus.count(),
+            "parent_config": parent_cfg,
+            "last_eval": self.last_eval,
             "best_holdout": (
                 {
                     "id": best["id"],
                     "cycle": best["cycle"],
                     "confirm_ppl": (best.get("eval") or {}).get("confirm_ppl"),
+                    "confirm_source": (best.get("eval") or {}).get("confirm_source"),
                     "config": best.get("config"),
+                    "hypothesis": best.get("hypothesis"),
                 }
                 if best
                 else None
@@ -157,21 +181,84 @@ class Harness:
                 "confirm_ppl": (best_all.get("eval") or {}).get("confirm_ppl"),
                 "config": best_all.get("config"),
             }
+        lines = [
+            f"best overall: {best_all['id']} confirm_ppl={(best_all.get('eval') or {}).get('confirm_ppl')}"
+            if best_all
+            else "best overall: none yet"
+        ]
+        seed_cfg = parent_cfg or (best or {}).get("config") or {}
+        query = " ".join(
+            [str((best or {}).get("hypothesis") or ""), " ".join(f"{k}={v}" for k, v in seed_cfg.items()), "improved lr steps"]
+        )
+        for h in self.corpus.search(query, limit=3):
+            lines.append(f"- {h['id']} [{h['verdict']}] ppl={h['confirm_ppl']} :: {h['snippet'][:160]}")
+        ctx["corpus_seeds"] = "\n".join(lines)
+        ctx["max_tool_calls"] = self.cfg.max_tool_calls
         return ctx
 
     # ---------------------------------------------------------------- research
 
+    def _ask_thinker(
+        self,
+        prompt: str,
+        *,
+        parent_cfg: dict[str, Any],
+        final_round: bool,
+    ) -> tuple[ThinkerAction | ParseError, str]:
+        raw = self.roles.generate("thinker", prompt, max_new_tokens=self.cfg.max_new_tokens)
+        parsed = parse_thinker_turn(raw, parent_config=parent_cfg)
+
+        # Missing ACTION: re-ask once preserving the reasoning so far.
+        if isinstance(parsed, ParseError) and parsed.kind in {"missing_action", "empty", "empty_action"}:
+            if final_round:
+                suffix = 'End with exactly ONE action line: ACTION: train {"hypothesis": "...", "config": {...}} or ACTION: done\n'
+            else:
+                suffix = (
+                    "End with exactly ONE action line: ACTION: tool <request> | ACTION: code <request> | "
+                    'ACTION: train {"hypothesis": "...", "config": {...}} | ACTION: done\n'
+                )
+            reask = f"{prompt}{parsed.reasoning}\n\n{suffix}" if parsed.reasoning else f"{prompt}{suffix}"
+            raw2 = self.roles.generate("thinker", reask, max_new_tokens=self.cfg.max_new_tokens)
+            parsed2 = parse_thinker_turn(raw2, parent_config=parent_cfg)
+            if isinstance(parsed2, ThinkerAction):
+                parsed2.reasoning = "\n\n".join(p for p in (parsed.reasoning, parsed2.reasoning) if p)
+                return parsed2, raw + "\n" + raw2
+            return parsed2, raw2
+
+        return parsed, raw
+
     def research(self, cycle: int) -> ResearchOutcome:
         ctx = self.context(cycle)
+        parent_cfg = ctx.get("parent_config") or BASE_LAB_CONFIG
+        prior_configs = self._prior_config_keys()
         outcome = ResearchOutcome()
         seen_calls: set[tuple[str, str]] = set()
         last_req_sig: tuple[str, str] | None = None
         consecutive_parse_errors = 0
 
         for rnd in range(1, self.cfg.max_rounds + 1):
+            ctx["tool_calls"] = outcome.tool_calls
+            final_round = rnd == self.cfg.max_rounds
             prompt = thinker_prompt(ctx, outcome.turns)
-            raw = self.roles.generate("thinker", prompt, max_new_tokens=self.cfg.max_new_tokens)
-            parsed = parse_thinker_turn(raw)
+            if final_round:
+                prompt += _FINAL_ROUND_NOTE
+            parsed, raw = self._ask_thinker(prompt, parent_cfg=parent_cfg, final_round=final_round)
+
+            # Final round must decide train or done; if thinker asked for tool/code, force once.
+            if final_round and isinstance(parsed, ThinkerAction) and parsed.kind in {"tool", "code"}:
+                force_turns = outcome.turns + [
+                    {"role": "thinker", "round": rnd, "reasoning": parsed.reasoning, "action": parsed.raw_action},
+                    {"role": "harness", "round": rnd, "error": "final round: tool/code closed; emit ACTION: train {...} or ACTION: done"},
+                ]
+                force_prompt = thinker_prompt(ctx, force_turns) + _FINAL_ROUND_NOTE
+                parsed2, raw2 = self._ask_thinker(force_prompt, parent_cfg=parent_cfg, final_round=True)
+                if isinstance(parsed2, ThinkerAction) and parsed2.kind in {"train", "done"}:
+                    parsed2.reasoning = "\n\n".join(p for p in (parsed.reasoning, parsed2.reasoning) if p)
+                    parsed, raw = parsed2, raw2
+                else:
+                    msg = parsed2.message if isinstance(parsed2, ParseError) else "final round requires ACTION: train or ACTION: done"
+                    parsed = ParseError("final_round_no_decision", msg, reasoning=parsed.reasoning)
+                    raw = raw2
 
             if isinstance(parsed, ParseError):
                 outcome.parse_errors += 1
@@ -194,6 +281,37 @@ class Harness:
 
             consecutive_parse_errors = 0
 
+            if parsed.kind == "train" and config_signature(parsed.config) in prior_configs:
+                err_msg = (
+                    f"config repeats the parent or an earlier config in this run "
+                    f"({json.dumps(parsed.config, sort_keys=True)}). "
+                    "Change at least one config key (lr, steps, hidden, layers, heads, seq_len, or batch) "
+                    "and emit ACTION: train again."
+                )
+                outcome.turns.append(
+                    {
+                        "role": "thinker",
+                        "round": rnd,
+                        "reasoning": parsed.reasoning,
+                        "action": parsed.raw_action,
+                        "raw": raw,
+                        "error": err_msg,
+                    }
+                )
+                print(f"[c{cycle} r{rnd}] rejected repeat config: {parsed.config}", flush=True)
+                if not final_round:
+                    continue
+                retry_prompt = thinker_prompt(ctx, outcome.turns) + _FINAL_ROUND_NOTE
+                parsed2, raw2 = self._ask_thinker(retry_prompt, parent_cfg=parent_cfg, final_round=True)
+                if (
+                    isinstance(parsed2, ThinkerAction)
+                    and parsed2.kind in {"train", "done"}
+                    and (parsed2.kind == "done" or config_signature(parsed2.config) not in prior_configs)
+                ):
+                    parsed, raw = parsed2, raw2
+                else:
+                    continue
+
             outcome.turns.append(
                 {
                     "role": "thinker",
@@ -210,8 +328,12 @@ class Harness:
                 break
 
             if parsed.kind == "train":
+                if parsed.inherited:
+                    print(f"[c{cycle} r{rnd}] inherited from parent: {parsed.inherited}", flush=True)
                 if parsed.repairs:
                     print(f"[c{cycle} r{rnd}] visible repairs: {parsed.repairs}", flush=True)
+                for w in parsed.warnings:
+                    print(f"[c{cycle} r{rnd}] WARNING hypothesis/config mismatch: {w}", flush=True)
                 outcome.train = parsed
                 print(f"[c{cycle} r{rnd}] thinker -> train config={parsed.config}", flush=True)
                 break
@@ -348,6 +470,8 @@ class Harness:
             if action.run:
                 res = self.sandbox.write_and_run(path, action.content, args=action.args, timeout_s=action.timeout_s)
                 ok_flag = res.get("returncode") == 0
+                if not ok_flag and res.get("stderr"):
+                    res = dict(res, stderr=res["stderr"][-240:])
                 tool_name = "write_and_run"
             else:
                 written = self.sandbox.write_file(path, action.content)
@@ -375,7 +499,7 @@ class Harness:
 
     # ------------------------------------------------------------ train + eval
 
-    def _build_pack(self, action: ThinkerAction) -> ArtifactPack:
+    def _build_pack(self, action: ThinkerAction, cycle: int) -> ArtifactPack:
         parent = self.last_checkpoint() or self.cfg.subject_checkpoint
         sources = list(action.sources) or list(DEFAULT_MIX)
         return ArtifactPack(
@@ -387,6 +511,7 @@ class Harness:
             eval_suite_version=1,
             parent_checkpoint=parent,
             budgets=Budgets(max_hours=min(0.5, self.cfg.train_max_hours), max_steps=int(action.config["steps"])),
+            cycle=cycle,
         )
 
     def _train_and_eval(self, pack: ArtifactPack) -> tuple[str, Job, dict[str, Any]]:
@@ -432,7 +557,6 @@ class Harness:
             res = self.research(cycle)
 
             if res.train is None:
-                # Never silently run a fallback default config when the thinker did not emit a valid train action.
                 verdict = "done without training" if res.done else (res.error or "no valid train action")
                 rec = self.corpus.append(
                     {
@@ -471,7 +595,7 @@ class Harness:
                 else None
             )
 
-            pack = self._build_pack(res.train)
+            pack = self._build_pack(res.train, cycle)
             pack_hash, job, ev = self._train_and_eval(pack)
             verdict = self._verdict(job, ev, prev_best)
             promo = promote_eval(
@@ -489,8 +613,10 @@ class Harness:
                     "kind": "cycle",
                     "hypothesis": res.train.hypothesis,
                     "config": dict(pack.config),
+                    "inherited_config": dict(res.train.inherited),
                     "sources": list(pack.data_manifest["sources"]),
                     "repairs": dict(res.train.repairs),
+                    "warnings": list(res.train.warnings),
                     "reasoning": res.reasoning,
                     "turns": res.turns,
                     "train": {
@@ -513,6 +639,8 @@ class Harness:
                 "job_id": job.id,
                 "job_status": job.status,
                 "config": dict(pack.config),
+                "inherited_config": dict(res.train.inherited),
+                "warnings": list(res.train.warnings),
                 "confirm_ppl": ev.get("confirm_ppl"),
                 "confirm_source": ev.get("confirm_source"),
                 "promoted": bool(promo.get("promoted")),

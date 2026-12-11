@@ -33,12 +33,13 @@ def pick_device(torch: Any) -> Any:
     return torch.device("cpu")
 
 
-def derive_seed(cfg: dict[str, Any], sources: list[str] | None = None) -> int:
-    """Return explicit config.seed or a deterministic 31-bit seed hashed from config + sources."""
+def derive_seed(cfg: dict[str, Any], sources: list[str] | None = None, cycle: int = 0) -> int:
+    """Return explicit config.seed or a deterministic 31-bit seed hashed from (config, sources, cycle)."""
     if cfg.get("seed") is not None:
         return int(cfg["seed"])
-    key = {k: cfg[k] for k in LAB_REQUIRED_CONFIG_KEYS if k in cfg}
+    key: dict[str, Any] = {k: cfg[k] for k in LAB_REQUIRED_CONFIG_KEYS if k in cfg}
     key["sources"] = list(sources or [])
+    key["cycle"] = int(cycle)
     blob = json.dumps(key, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return int.from_bytes(sha256(blob).digest()[:4], "big") & 0x7FFFFFFF
 
@@ -182,7 +183,8 @@ def train(job_dir: Path) -> dict[str, Any]:
     lr = float(cfg["lr"])
     steps = int(cfg["steps"])
     vocab = 256
-    seed = derive_seed(cfg, sources)
+    cycle = int(pack.get("cycle") or 0)
+    seed = derive_seed(cfg, sources, cycle=cycle)
     seed_everything(torch, seed)
 
     text = load_text(pack, job_dir)

@@ -1,4 +1,4 @@
-"""Role checkpoint resolution (~/pt/roles/<role>/best.pt), CLI/env overrides, and local .pt loading."""
+"""Role checkpoint resolution (~/pt/roles/<role>/best.pt), slm270 default loader, and custom hooks."""
 
 from __future__ import annotations
 
@@ -23,27 +23,80 @@ def _clean_role_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "LAB_CODER_MODEL",
         "LAB_ROLE_LOADER",
         "LAB_PT_ROOT",
+        "LAB_TOKENIZER",
     ):
         monkeypatch.delenv(var, raising=False)
 
 
+def _write_tiny_tokenizer(tok_path: Path, vocab_size: int = 64) -> None:
+    tokenizers = pytest.importorskip("tokenizers")
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
+    vocab = {"<|endoftext|>": 0, "<unk>": 1, "{": 2, "}": 3, "ACTION:": 4, "done": 5, "```python": 6, "```": 7}
+    for i in range(len(vocab), vocab_size):
+        vocab[f"tok{i}"] = i
+    tok = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    tok.pre_tokenizer = Whitespace()
+    tok_path.parent.mkdir(parents=True, exist_ok=True)
+    tok.save(str(tok_path))
+
+
+def _write_slm270_ckpt(ckpt_path: Path, *, vocab: int = 64) -> None:
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(0)
+    n_heads, n_kv_heads, head_dim, n_layers, max_seq = 4, 2, 8, 1, 32
+    d_model = n_heads * head_dim
+    mlp_dim = 48
+    state = {
+        "_orig_mod.embed.weight": torch.randn(vocab, d_model) * 0.05,
+        "_orig_mod.norm.weight": torch.ones(d_model),
+        "_orig_mod.blocks.0.attn_norm.weight": torch.ones(d_model),
+        "_orig_mod.blocks.0.attn.q.weight": torch.randn(n_heads * head_dim, d_model) * 0.05,
+        "_orig_mod.blocks.0.attn.k.weight": torch.randn(n_kv_heads * head_dim, d_model) * 0.05,
+        "_orig_mod.blocks.0.attn.v.weight": torch.randn(n_kv_heads * head_dim, d_model) * 0.05,
+        "_orig_mod.blocks.0.attn.q_norm.weight": torch.ones(head_dim),
+        "_orig_mod.blocks.0.attn.k_norm.weight": torch.ones(head_dim),
+        "_orig_mod.blocks.0.attn.o.weight": torch.randn(d_model, n_heads * head_dim) * 0.05,
+        "_orig_mod.blocks.0.mlp_norm.weight": torch.ones(d_model),
+        "_orig_mod.blocks.0.mlp.gate_up.weight": torch.randn(2 * mlp_dim, d_model) * 0.05,
+        "_orig_mod.blocks.0.mlp.down.weight": torch.randn(d_model, mlp_dim) * 0.05,
+    }
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "model": state,
+            "config": {
+                "model": {
+                    "n_heads": n_heads,
+                    "n_kv_heads": n_kv_heads,
+                    "head_dim": head_dim,
+                    "n_layers": n_layers,
+                    "norm_eps": 1e-5,
+                    "rope_theta": 10000.0,
+                    "max_seq": max_seq,
+                }
+            },
+        },
+        ckpt_path,
+    )
+    _write_tiny_tokenizer(ckpt_path.parent / "tokenizer" / "tokenizer.json", vocab_size=vocab)
+
+
 def test_role_checkpoint_resolution_defaults_env_and_explicit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Default resolves to ~/pt/roles/<role>/best.pt
     assert resolve_role_ckpt("thinker") == Path.home() / "pt" / "roles" / "thinker" / "best.pt"
     assert resolve_role_ckpt("tooler") == Path.home() / "pt" / "roles" / "tooler" / "best.pt"
     assert resolve_role_ckpt("coder") == Path.home() / "pt" / "roles" / "coder" / "best.pt"
 
-    # LAB_ROLES_DIR overrides root
     monkeypatch.setenv("LAB_ROLES_DIR", str(tmp_path / "custom_roles"))
     assert resolve_role_ckpt("coder") == tmp_path / "custom_roles" / "coder" / "best.pt"
 
-    # Per-role env var overrides LAB_ROLES_DIR
     env_ckpt = tmp_path / "my_thinker.pt"
     monkeypatch.setenv("LAB_THINKER_CKPT", str(env_ckpt))
     cfg = LabConfig.from_env(tmp_path / "run")
     assert cfg.role_ckpt("thinker") == env_ckpt
 
-    # Explicit CLI override beats env var
     cli_ckpt = tmp_path / "cli_thinker.pt"
     cfg2 = LabConfig.from_env(tmp_path / "run2", thinker_ckpt=cli_ckpt)
     assert cfg2.role_ckpt("thinker") == cli_ckpt
@@ -56,6 +109,48 @@ def test_missing_checkpoint_raises_clear_error_without_fallback(tmp_path: Path) 
         backend.generate("hello")
     msg = str(ei.value)
     assert "thinker" in msg and str(missing) in msg and "--thinker" in msg and "LAB_THINKER_CKPT" in msg
+
+
+def test_slm270_checkpoint_loads_by_default_and_kv_cache_matches_full_forward(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("tokenizers")
+    from lab.slm_loader import SLMRole, _cut, _done
+
+    ckpt = tmp_path / "roles" / "thinker" / "best.pt"
+    _write_slm270_ckpt(ckpt)
+
+    # Loads by default with NO LAB_ROLE_LOADER set.
+    backend = CheckpointBackend("thinker", ckpt, device="cpu")
+    out = backend.generate("tok8 tok9", max_new_tokens=4)
+    assert isinstance(out, str) and backend.loaded is True
+    assert isinstance(backend._runner, SLMRole)
+
+    # Verify KV-cached incremental forward matches single-shot full-sequence forward.
+    runner = backend._runner
+    full_ids = torch.tensor([[0, 8, 9, 10, 11]], dtype=torch.long)
+    full_logits, _ = runner.forward(full_ids, None)
+    _, kv = runner.forward(full_ids[:, :3], None)
+    _, kv = runner.forward(full_ids[:, 3:4], kv)
+    inc_logits, _ = runner.forward(full_ids[:, 4:5], kv)
+    assert torch.allclose(full_logits, inc_logits, atol=1e-5)
+
+    # Per-role stop & cut helpers.
+    assert _done("tooler", '{"tool": "list_episodes", "args": {}} extra')
+    assert _cut("tooler", '{"tool": "list_episodes", "args": {}} extra') == '{"tool": "list_episodes", "args": {}}'
+    assert _done("coder", "```python\nprint(1)\n```trailing")
+    assert _cut("coder", "```python\nprint(1)\n```trailing") == "```python\nprint(1)\n```"
+    assert _done("thinker", 'reason\nACTION: train {"hypothesis": "x", "config": {"lr": 0.001}} trailing')
+    assert _cut("thinker", 'reason\nACTION: train {"hypothesis": "x", "config": {"lr": 0.001}} trailing') == (
+        'reason\nACTION: train {"hypothesis": "x", "config": {"lr": 0.001}}'
+    )
+
+
+def test_unsupported_checkpoint_format_raises_clearly(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    ckpt = tmp_path / "unknown.pt"
+    torch.save({"weights": {}, "config": {"hidden": 16}}, ckpt)
+    with pytest.raises(RuntimeError, match="unsupported role"):
+        CheckpointBackend("thinker", ckpt, device="cpu").generate("hi")
 
 
 def test_checkpoint_backend_loads_tinygpt_pt_and_generates(tmp_path: Path) -> None:
@@ -79,50 +174,7 @@ def test_checkpoint_backend_loads_tinygpt_pt_and_generates(tmp_path: Path) -> No
     backend = CheckpointBackend("thinker", job_dir / "checkpoint.pt", device="cpu")
     assert backend.loaded is False
     out = backend.generate("Once upon a time", max_new_tokens=6)
-    assert backend.loaded is True
-    assert isinstance(out, str)
-
-
-def test_checkpoint_backend_loads_dense_rope_swiglu_pt_with_orig_mod_prefix(tmp_path: Path) -> None:
-    torch = pytest.importorskip("torch")
-    hidden, inter, vocab, heads, kv_heads = 16, 32, 256, 4, 2
-    head_dim = hidden // heads
-    state = {
-        "_orig_mod.tok_embeddings.weight": torch.randn(vocab, hidden) * 0.02,
-        "_orig_mod.norm.weight": torch.ones(hidden),
-        "_orig_mod.layers.0.attention_norm.weight": torch.ones(hidden),
-        "_orig_mod.layers.0.ffn_norm.weight": torch.ones(hidden),
-        "_orig_mod.layers.0.attention.wq.weight": torch.randn(hidden, hidden) * 0.02,
-        "_orig_mod.layers.0.attention.wk.weight": torch.randn(kv_heads * head_dim, hidden) * 0.02,
-        "_orig_mod.layers.0.attention.wv.weight": torch.randn(kv_heads * head_dim, hidden) * 0.02,
-        "_orig_mod.layers.0.attention.wo.weight": torch.randn(hidden, hidden) * 0.02,
-        "_orig_mod.layers.0.feed_forward.w1.weight": torch.randn(inter, hidden) * 0.02,
-        "_orig_mod.layers.0.feed_forward.w2.weight": torch.randn(hidden, inter) * 0.02,
-        "_orig_mod.layers.0.feed_forward.w3.weight": torch.randn(inter, hidden) * 0.02,
-    }
-    ckpt = tmp_path / "best.pt"
-    torch.save(
-        {
-            "model": state,
-            "config": {
-                "hidden": hidden,
-                "layers": 1,
-                "heads": heads,
-                "kv_heads": kv_heads,
-                "intermediate": inter,
-                "vocab": vocab,
-                "seq_len": 32,
-            },
-        },
-        ckpt,
-    )
-    backend = CheckpointBackend("coder", ckpt, device="cpu")
-    out_kv = backend.generate("def f():", max_new_tokens=6)
-    assert isinstance(out_kv, str) and backend.loaded is True
-    # Verify KV-cached decode matches uncached full-sequence decode token-for-token.
-    backend._runner.model.supports_kv_cache = False
-    out_full = backend.generate("def f():", max_new_tokens=6)
-    assert out_kv == out_full
+    assert backend.loaded is True and isinstance(out, str)
 
 
 def test_custom_role_loader_hook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -135,7 +187,6 @@ def test_custom_role_loader_hook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         "        def generate(self, prompt, max_new_tokens=16):\n"
         "            return f'{role}:{path.name}:{len(prompt)}'\n"
         "    return R()\n",
-        encoding="utf-8",
     )
     monkeypatch.setenv("LAB_PT_ROOT", str(tmp_path))
     monkeypatch.setenv("LAB_ROLE_LOADER", "my_pt_loader:load_role")

@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 import importlib
 import os
-import re
 import sys
 import threading
 
@@ -67,261 +66,36 @@ def _strip_prefix(state: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _find_tokenizer_file(ckpt_path: Path, cfg: dict[str, Any], blob: dict[str, Any]) -> Path | None:
-    candidates: list[Path] = []
-    for raw in (os.environ.get("LAB_TOKENIZER"), blob.get("tokenizer_path"), cfg.get("tokenizer_path"), cfg.get("tokenizer")):
-        if isinstance(raw, (str, Path)) and str(raw).strip():
-            candidates.append(Path(str(raw)).expanduser())
-    parents = [ckpt_path.parent, ckpt_path.parent.parent]
-    if len(ckpt_path.parents) >= 3:
-        parents.append(ckpt_path.parents[2])
-    for parent in parents:
-        for name in ("tokenizer.json", "bpe.json", "tokenizer.model"):
-            candidates.append(parent / name)
-    for cand in candidates:
-        if cand.is_file():
-            return cand
-    return None
+class _TinyGPTRunner:
+    """Byte-level runner for lab.train.loop TinyGPT .pt checkpoints (smoke tests)."""
 
-
-class _ByteTokenizer:
-    eos_id: int | None = None
-
-    def encode(self, text: str) -> list[int]:
-        return list(text.encode("utf-8", errors="replace"))
-
-    def decode(self, ids: list[int]) -> str:
-        return bytes(i & 0xFF for i in ids).decode("utf-8", errors="replace")
-
-
-class _TokenizersWrapper:
-    def __init__(self, tok: Any, eos_id: int | None = None) -> None:
-        self._tok = tok
-        if eos_id is None:
-            for name in ("<|im_end|>", "<|endoftext|>", "</s>", "<eos>"):
-                tid = tok.token_to_id(name)
-                if tid is not None:
-                    eos_id = int(tid)
-                    break
-        self.eos_id = eos_id
-
-    def encode(self, text: str) -> list[int]:
-        return list(self._tok.encode(text).ids)
-
-    def decode(self, ids: list[int]) -> str:
-        return str(self._tok.decode(ids, skip_special_tokens=True))
-
-
-def _load_tokenizer(ckpt_path: Path, cfg: dict[str, Any], blob: dict[str, Any], vocab: int) -> Any:
-    tok_obj = blob.get("tokenizer")
-    if tok_obj is not None and hasattr(tok_obj, "encode") and hasattr(tok_obj, "decode"):
-        return tok_obj
-    if vocab == 256:
-        return _ByteTokenizer()
-    tok_file = _find_tokenizer_file(ckpt_path, cfg, blob)
-    if tok_file is None:
-        raise RuntimeError(
-            f"cannot find tokenizer.json for {ckpt_path} (vocab={vocab}); "
-            "place tokenizer.json beside best.pt or ~/pt/, or set LAB_TOKENIZER=/path/to/tokenizer.json"
-        )
-    try:
-        from tokenizers import Tokenizer  # type: ignore
-
-        return _TokenizersWrapper(Tokenizer.from_file(str(tok_file)), eos_id=cfg.get("eos_token_id"))
-    except ImportError as e:
-        raise RuntimeError(
-            f"loading {tok_file} needs the `tokenizers` package (pip install tokenizers) "
-            "or a custom LAB_ROLE_LOADER"
-        ) from e
-
-
-def _build_dense_lm(torch: Any, nn: Any, F: Any, cfg: dict[str, Any], state: dict[str, Any]) -> Any:
-    """Minimal dense RoPE/RMSNorm/SwiGLU decoder with KV cache for Erick's ~270M .pt checkpoints."""
-    del nn
-
-    def _pick(prefix: str, *names: str) -> Any:
-        for n in names:
-            k = f"{prefix}{n}"
-            if k in state:
-                return state[k]
-        raise KeyError(f"missing weight under {prefix!r}: tried {names}")
-
-    emb_w = _pick("", "tok_embeddings.weight", "embed_tokens.weight", "model.embed_tokens.weight", "tok.weight", "wte.weight")
-    norm_w = _pick("", "norm.weight", "model.norm.weight", "ln_f.weight", "ln.weight")
-    head_w = next((state[k] for k in ("output.weight", "lm_head.weight", "head.weight") if k in state), emb_w)
-
-    layer_prefix = next(
-        (p for p in ("layers.", "model.layers.", "blocks.", "h.") if any(k.startswith(f"{p}0.") for k in state)),
-        None,
-    )
-    if layer_prefix is None:
-        raise KeyError("unrecognized transformer block prefix in state_dict")
-
-    inferred_layers = max(
-        (int(m.group(1)) for k in state if (m := re.match(re.escape(layer_prefix) + r"(\d+)\.", k))),
-        default=-1,
-    ) + 1
-    vocab = int(cfg.get("vocab") or cfg.get("vocab_size") or emb_w.shape[0])
-    hidden = int(cfg.get("hidden") or cfg.get("hidden_size") or cfg.get("d_model") or cfg.get("n_embd") or cfg.get("dim") or emb_w.shape[1])
-    layers = int(cfg.get("layers") or cfg.get("num_hidden_layers") or cfg.get("n_layers") or cfg.get("n_layer") or inferred_layers)
-    heads = int(cfg.get("heads") or cfg.get("num_attention_heads") or cfg.get("n_heads") or cfg.get("n_head"))
-    seq_len = int(cfg.get("seq_len") or cfg.get("max_seq_len") or cfg.get("max_position_embeddings") or cfg.get("block_size") or cfg.get("context_length") or 2048)
-    rope_theta = float(cfg.get("rope_theta") or cfg.get("rope_base") or 10000.0)
-    rms_eps = float(cfg.get("rms_eps") or cfg.get("rms_norm_eps") or 1e-5)
-    head_dim = hidden // heads
-
-    block_weights = []
-    for i in range(layers):
-        p = f"{layer_prefix}{i}."
-        attn_p = next((f"{p}{a}" for a in ("attention.", "self_attn.", "attn.", "") if any(k.startswith(f"{p}{a}") for k in state)), p)
-        mlp_p = next((f"{p}{m}" for m in ("feed_forward.", "mlp.", "ffn.", "") if any(k.startswith(f"{p}{m}") for k in state)), p)
-        block_weights.append(
-            {
-                "n1": _pick(p, "attention_norm.weight", "input_layernorm.weight", "norm1.weight", "ln1.weight"),
-                "n2": _pick(p, "ffn_norm.weight", "post_attention_layernorm.weight", "norm2.weight", "ln2.weight"),
-                "wq": _pick(attn_p, "wq.weight", "q_proj.weight"),
-                "wk": _pick(attn_p, "wk.weight", "k_proj.weight"),
-                "wv": _pick(attn_p, "wv.weight", "v_proj.weight"),
-                "wo": _pick(attn_p, "wo.weight", "o_proj.weight"),
-                "w1": _pick(mlp_p, "w1.weight", "gate_proj.weight"),
-                "w2": _pick(mlp_p, "w2.weight", "down_proj.weight"),
-                "w3": _pick(mlp_p, "w3.weight", "up_proj.weight"),
-            }
-        )
-
-    kv_heads = int(
-        cfg.get("kv_heads")
-        or cfg.get("num_key_value_heads")
-        or cfg.get("n_kv_heads")
-        or (block_weights[0]["wk"].shape[0] // head_dim)
-    )
-    inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=emb_w.device) / head_dim))
-
-    def rms_norm(x: Any, w: Any) -> Any:
-        xf = x.float()
-        return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + rms_eps)).to(x.dtype) * w
-
-    def apply_rope(x: Any, offset: int) -> Any:
-        t = x.shape[2]
-        positions = torch.arange(offset, offset + t, device=x.device, dtype=torch.float32)
-        freqs = torch.outer(positions, inv_freq)
-        cos = freqs.cos().to(x.dtype)[None, None, :, :]
-        sin = freqs.sin().to(x.dtype)[None, None, :, :]
-        x1, x2 = x[..., ::2], x[..., 1::2]
-        return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2)
-
-    class DenseLM:
-        supports_kv_cache = True
-
-        def __init__(self) -> None:
-            self.seq = seq_len
-            self.vocab = vocab
-            self.device = emb_w.device
-
-        def forward_kv(self, idx: Any, kv: list[tuple[Any, Any]] | None = None) -> tuple[Any, list[tuple[Any, Any]]]:
-            b, t = idx.shape
-            offset = int(kv[0][0].shape[2]) if kv else 0
-            x = F.embedding(idx, emb_w)
-            rep = heads // kv_heads
-            new_kv: list[tuple[Any, Any]] = []
-            for i, bw in enumerate(block_weights):
-                h = rms_norm(x, bw["n1"])
-                q = F.linear(h, bw["wq"]).view(b, t, heads, head_dim).transpose(1, 2)
-                k = F.linear(h, bw["wk"]).view(b, t, kv_heads, head_dim).transpose(1, 2)
-                v = F.linear(h, bw["wv"]).view(b, t, kv_heads, head_dim).transpose(1, 2)
-                q, k = apply_rope(q, offset), apply_rope(k, offset)
-                if kv is not None:
-                    k = torch.cat((kv[i][0], k), dim=2)
-                    v = torch.cat((kv[i][1], v), dim=2)
-                new_kv.append((k, v))
-                k_eff = k.repeat_interleave(rep, dim=1) if rep > 1 else k
-                v_eff = v.repeat_interleave(rep, dim=1) if rep > 1 else v
-                attn = F.scaled_dot_product_attention(q, k_eff, v_eff, is_causal=(t > 1 and offset == 0))
-                x = x + F.linear(attn.transpose(1, 2).contiguous().view(b, t, hidden), bw["wo"])
-                h2 = rms_norm(x, bw["n2"])
-                x = x + F.linear(F.silu(F.linear(h2, bw["w1"])) * F.linear(h2, bw["w3"]), bw["w2"])
-            return F.linear(rms_norm(x, norm_w), head_w), new_kv
-
-        def __call__(self, idx: Any) -> Any:
-            logits, _ = self.forward_kv(idx, kv=None)
-            return logits
-
-    return DenseLM()
-
-
-class _AutoregressiveRunner:
-    def __init__(self, model: Any, tokenizer: Any, seq_len: int, device: Any) -> None:
+    def __init__(self, model: Any, seq_len: int, device: Any) -> None:
         self.model = model
-        self.tokenizer = tokenizer
         self.seq_len = seq_len
         self.device = device
 
     def generate(self, prompt: str, *, max_new_tokens: int = 1024) -> str:
         import torch
 
-        ids = list(self.tokenizer.encode(prompt)) or [0]
-        eos_id = getattr(self.tokenizer, "eos_id", None)
+        ids = list(prompt.encode("utf-8", errors="replace")) or [0]
         generated: list[int] = []
-        use_kv = bool(getattr(self.model, "supports_kv_cache", False))
-        kv: list[tuple[Any, Any]] | None = None
         with torch.inference_mode():
-            if use_kv:
-                ctx = ids[-max(1, self.seq_len - 1) :]
-                logits, kv = self.model.forward_kv(torch.tensor([ctx], dtype=torch.long, device=self.device), kv=None)
-            else:
-                logits = None
             for _ in range(max_new_tokens):
-                if use_kv:
-                    nxt = int(logits[0, -1].argmax().item())
-                else:
-                    ctx = ids[-self.seq_len :]
-                    logits = self.model(torch.tensor([ctx], dtype=torch.long, device=self.device))
-                    nxt = int(logits[0, -1].argmax().item())
-                if eos_id is not None and nxt == eos_id:
-                    break
+                ctx = ids[-self.seq_len :]
+                logits = self.model(torch.tensor([ctx], dtype=torch.long, device=self.device))
+                nxt = int(logits[0, -1].argmax().item())
                 generated.append(nxt)
                 ids.append(nxt)
-                if len(generated) >= 4:
-                    tail = self.tokenizer.decode(generated[-8:])
-                    if "<|im_end|>" in tail or "<|endoftext|>" in tail:
-                        break
-                if use_kv:
-                    if kv is not None and int(kv[0][0].shape[2]) >= self.seq_len:
-                        # Context full: fall back to sliding window prefill.
-                        ctx = ids[-max(1, self.seq_len - 1) :]
-                        logits, kv = self.model.forward_kv(torch.tensor([ctx], dtype=torch.long, device=self.device), kv=None)
-                    else:
-                        logits, kv = self.model.forward_kv(torch.tensor([[nxt]], dtype=torch.long, device=self.device), kv=kv)
-        text = self.tokenizer.decode(generated)
-        for stop in ("<|im_end|>", "<|endoftext|>"):
-            if stop in text:
-                text = text.split(stop, 1)[0]
-        return text
+        return bytes(i & 0xFF for i in generated).decode("utf-8", errors="replace")
 
 
 def _try_custom_loader(ckpt_path: Path, role: str, device: str | None) -> Any | None:
     spec = os.environ.get("LAB_ROLE_LOADER", "").strip()
+    if not spec:
+        return None
     pt_root = Path(os.environ.get("LAB_PT_ROOT", "~/pt")).expanduser()
     if pt_root.is_dir() and str(pt_root) not in sys.path:
         sys.path.insert(0, str(pt_root))
-    if not spec:
-        # Auto-discover ~/pt/role_loader.py or ~/pt/infer.py if it exports load_role.
-        search_roots = [pt_root]
-        if len(ckpt_path.parents) >= 3 and ckpt_path.parents[1].name == "roles":
-            search_roots.insert(0, ckpt_path.parents[2])
-        for root in search_roots:
-            for mod_name in ("role_loader", "infer", "generate"):
-                if (root / f"{mod_name}.py").is_file():
-                    if str(root) not in sys.path:
-                        sys.path.insert(0, str(root))
-                    try:
-                        mod = importlib.import_module(mod_name)
-                    except Exception:
-                        continue
-                    fn = getattr(mod, "load_role", None)
-                    if callable(fn):
-                        return fn(ckpt_path, role=role, device=device)
-        return None
     if ":" not in spec:
         raise ValueError(f"LAB_ROLE_LOADER must be 'module:function', got {spec!r}")
     mod_name, fn_name = spec.split(":", 1)
@@ -352,45 +126,30 @@ def load_pt_role(ckpt_path: Path, *, role: str, device: str | None = None, infer
         )
 
     import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
 
-    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    blob = torch.load(ckpt_path, map_location=dev, weights_only=False)
+    from lab.slm_loader import is_slm_checkpoint, load_role as load_slm_role
+
+    blob = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     if hasattr(blob, "generate") and callable(blob.generate):
         return blob
-    if not isinstance(blob, dict):
-        raise RuntimeError(f"{ckpt_path}: expected dict checkpoint, got {type(blob).__name__}")
+    if is_slm_checkpoint(blob):
+        return load_slm_role(ckpt_path, role=role, device=device, blob=blob)
 
-    raw_state = blob.get("model") or blob.get("model_state_dict") or blob.get("state_dict")
-    cfg = dict(blob.get("config") or blob.get("model_config") or blob.get("arch") or {})
-    if not isinstance(raw_state, dict):
-        raise RuntimeError(
-            f"{ckpt_path}: checkpoint has no model state_dict (top-level keys: {sorted(blob)[:12]}). "
-            "Set LAB_ROLE_LOADER=module:load_role for custom checkpoint layouts."
-        )
-    state = _strip_prefix(raw_state)
+    if isinstance(blob, dict) and isinstance(blob.get("model"), dict):
+        state = _strip_prefix(blob["model"])
+        if "tok.weight" in state and "pos.weight" in state and any(k.startswith("blocks.layers.") for k in state):
+            from lab.train.loop import load_checkpoint
 
-    # TinyGPT byte checkpoint (lab.train.loop format).
-    if "tok.weight" in state and "pos.weight" in state and any(k.startswith("blocks.layers.") for k in state):
-        from lab.train.loop import load_checkpoint
+            dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+            model, arch, dev_loaded, _ = load_checkpoint(ckpt_path, device=dev)
+            model.eval()
+            return _TinyGPTRunner(model, int(arch["seq_len"]), dev_loaded)
 
-        model, arch, dev_loaded, _ = load_checkpoint(ckpt_path, device=dev)
-        model.eval()
-        return _AutoregressiveRunner(model, _ByteTokenizer(), int(arch["seq_len"]), dev_loaded)
-
-    # Dense RoPE/RMSNorm/SwiGLU transformer checkpoint (~270M role checkpoints).
-    try:
-        model = _build_dense_lm(torch, nn, F, cfg, state)
-        tok = _load_tokenizer(ckpt_path, cfg, blob, model.vocab)
-        return _AutoregressiveRunner(model, tok, model.seq, model.device)
-    except Exception as exc:
-        sample_keys = sorted(state)[:10]
-        raise RuntimeError(
-            f"could not auto-load role '{role}' checkpoint {ckpt_path}: {exc}. "
-            f"config keys={sorted(cfg)}, sample state_dict keys={sample_keys}. "
-            "Export load_role(ckpt_path, role=..., device=...) via LAB_ROLE_LOADER=module:load_role."
-        ) from exc
+    keys = sorted(blob)[:12] if isinstance(blob, dict) else [type(blob).__name__]
+    raise RuntimeError(
+        f"unsupported role '{role}' checkpoint {ckpt_path} (keys={keys}); "
+        "expected an slm270 .pt with config.model or set LAB_ROLE_LOADER=module:load_role"
+    )
 
 
 class CheckpointBackend:
