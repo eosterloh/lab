@@ -204,10 +204,61 @@ class ThinkerAction:
     raw_action: str = ""
 
 
+_CFG_OPEN_RE = re.compile(r'"config"\s*:\s*\{')
+
+
+def _close_after_first_config(blob: str) -> str | None:
+    """Close the outer `{` right after the first balanced `"config": {...}` when trailing keys repeat or truncate."""
+    cleaned = _strip_special(blob).strip()
+    start = cleaned.find("{")
+    if start < 0:
+        return None
+    tail = cleaned[start:]
+    m = _CFG_OPEN_RE.search(tail)
+    if not m:
+        return None
+    depth, in_str, esc = 0, False, False
+    cfg_end: int | None = None
+    for i in range(m.end() - 1, len(tail)):
+        ch = tail[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                cfg_end = i
+                break
+    if cfg_end is None:
+        return None
+    after = tail[cfg_end + 1 :].lstrip()
+    if after.startswith("}") or (after and not after.startswith(",")):
+        return None
+    return tail[: cfg_end + 1] + "}"
+
+
 def _parse_train_payload(
     payload: str, reasoning: str, parent_config: dict[str, Any] | None = None
 ) -> ThinkerAction | ParseError:
     data, err = _extract_balanced_json(payload, reject_duplicate_keys=True)
+    recovered_first = False
+    if err is not None or data is None:
+        candidate = _close_after_first_config(payload)
+        if candidate is not None:
+            rec_data, rec_err = _extract_balanced_json(candidate, reject_duplicate_keys=True)
+            if rec_err is None and rec_data is not None:
+                data, err, recovered_first = rec_data, None, True
+            elif rec_err and "duplicate JSON" in rec_err:
+                err = rec_err
     if err is not None or data is None:
         kind = "truncated_json" if err and "truncated" in err else ("duplicate_key" if err and "duplicate JSON" in err else "invalid_json")
         return ParseError(
@@ -221,6 +272,8 @@ def _parse_train_payload(
 
     errors: list[str] = []
     repairs: dict[str, str] = {}
+    if recovered_first:
+        repairs["json"] = "closed after first complete config object"
     inherited: dict[str, Any] = {}
 
     hypothesis = str(data.get("hypothesis") or "").strip()
