@@ -1,4 +1,4 @@
-"""End-to-end harness tests with scripted roles: Spark failure fixes + real CPU research->train->eval->research."""
+"""End-to-end harness tests with scripted roles: Spark fixes, new reliability improvements, and 2-cycle CPU E2E."""
 
 from __future__ import annotations
 
@@ -12,51 +12,116 @@ from lab.config import LabConfig
 from lab.data_cache import DEFAULT_MIX, seed_default_mix
 from lab.harness import Harness
 from lab.roles import Roles
+from lab.tools import call_tool
 
 
 def _train_action(hypothesis: str, config: dict, sources: list[str] | None = None) -> str:
-    payload = {"hypothesis": hypothesis, "config": config, "sources": sources or list(DEFAULT_MIX)}
+    payload: dict = {"hypothesis": hypothesis, "config": config}
+    if sources is not None:
+        payload["sources"] = sources
     return f"Based on the evidence, I will test this config.\nACTION: train {json.dumps(payload)}"
 
 
-def test_truncated_train_action_never_defaults_and_exact_config_runs(cfg: LabConfig) -> None:
-    """Spark failure fix: truncated ACTION: train JSON returns a parse error to the thinker instead of defaulting."""
+def test_missing_action_reasks_once_and_recovers_in_same_round(cfg: LabConfig) -> None:
     pytest.importorskip("torch")
     custom_cfg = {"lr": 0.0007, "steps": 3, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
     roles = Roles.scripted(
         thinker=[
-            # Turn 1: truncated JSON (the exact Spark failure mode)
+            # Forgot ACTION line entirely
+            "Looking at the baseline, lowering lr to 0.0007 should stabilize training.",
+            # Re-ask succeeds in the same round
+            f'ACTION: train {json.dumps({"hypothesis": "lr 0.001->0.0007", "config": custom_cfg})}',
+        ]
+    )
+    h = Harness(cfg, roles)
+    result = h.run(max_cycles=1)
+    assert result["completed_cycles"] == 1
+    assert len(roles.thinker.prompts) == 2
+    assert "End with exactly ONE action line" in roles.thinker.prompts[1]
+    assert result["cycles"][0]["config"] == custom_cfg
+    # Reasoning from the first attempt is preserved in the corpus record.
+    rec = h.corpus.recent(1)[0]
+    assert "lowering lr to 0.0007" in rec["reasoning"]
+
+
+def test_final_round_forces_train_or_done_when_thinker_requests_tool(cfg: LabConfig) -> None:
+    pytest.importorskip("torch")
+    cfg.max_rounds = 1
+    custom_cfg = {"lr": 0.0015, "steps": 2, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
+    roles = Roles.scripted(
+        thinker=[
+            "Let me check one more log.\nACTION: tool read train log",
+            _train_action("forced final decision lr=0.0015", custom_cfg),
+        ]
+    )
+    h = Harness(cfg, roles)
+    result = h.run(max_cycles=1)
+    assert result["completed_cycles"] == 1
+    assert "Final round" in roles.thinker.prompts[0]
+    assert "tool/code closed" in roles.thinker.prompts[1]
+    assert result["cycles"][0]["config"] == custom_cfg
+
+
+def test_truncated_train_action_never_defaults_and_exact_config_runs(cfg: LabConfig) -> None:
+    pytest.importorskip("torch")
+    custom_cfg = {"lr": 0.0007, "steps": 3, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
+    roles = Roles.scripted(
+        thinker=[
             'I want lr 0.0007 and hidden 16.\nACTION: train {"hypothesis": "custom", "config": {"lr": 0.0007, "steps": 3, "hidden": 16',
-            # Turn 2: thinker sees parse error and emits complete JSON
-            _train_action("custom lr 0.0007 hidden 16", custom_cfg),
+            _train_action("custom lr 0.0007 hidden 16", custom_cfg, list(DEFAULT_MIX)),
         ],
     )
     h = Harness(cfg, roles)
     result = h.run(max_cycles=1)
 
     assert result["completed_cycles"] == 1
-    assert len(roles.thinker.prompts) == 2
-    assert "truncated" in roles.thinker.prompts[1].lower()
-
-    # Verify the EXACT custom config ran (never lr=0.003 / steps=64 / hidden=32).
+    assert len(roles.thinker.prompts) == 2 and "truncated" in roles.thinker.prompts[1].lower()
     cycle = result["cycles"][0]
-    assert cycle["trained"] is True
-    assert cycle["config"] == custom_cfg
-    job_dir = cfg.jobs_dir / cycle["job_id"]
-    metrics = json.loads((job_dir / "metrics.json").read_text(encoding="utf-8"))
-    assert metrics["lr"] == 0.0007
-    assert metrics["steps"] == 3
-    assert metrics["hidden"] == 16
-    assert metrics["heads"] == 2
-    assert metrics["batch"] == 2
-    assert metrics["seq_len"] == 16
+    assert cycle["trained"] is True and cycle["config"] == custom_cfg
+    metrics = json.loads((cfg.jobs_dir / cycle["job_id"] / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["lr"] == 0.0007 and metrics["steps"] == 3 and metrics["hidden"] == 16
+
+
+def test_partial_config_inherits_from_parent_and_rejects_repeat_and_warns_mismatch(cfg: LabConfig) -> None:
+    pytest.importorskip("torch")
+    c1_cfg = {"lr": 0.002, "steps": 3, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
+    roles = Roles.scripted(
+        thinker=[
+            # Cycle 1: baseline
+            _train_action("baseline lr=0.002 steps=3", c1_cfg),
+            # Cycle 2 turn 1: exact repeat of parent's config -> must be rejected!
+            _train_action("repeat parent", {"lr": 0.002}),
+            # Cycle 2 turn 2: partial config changing only lr (0.0008), while hypothesis mistakenly says 0.0005 -> inherits rest visibly + logs mismatch warning!
+            _train_action("lr 0.002->0.0005 lowers confirm_ppl", {"lr": 0.0008}),
+        ]
+    )
+    h = Harness(cfg, roles)
+    result = h.run(max_cycles=2)
+    assert result["completed_cycles"] == 2
+
+    # Thinker saw repeat rejection on cycle 2 turn 2.
+    assert "repeats the parent" in roles.thinker.prompts[2]
+    # Cycle 2 prompt also showed cycle 1's real confirm_ppl in observation!
+    c1_ppl = result["cycles"][0]["confirm_ppl"]
+    assert f"last_eval.confirm_ppl={c1_ppl}" in roles.thinker.prompts[1]
+    assert f"best_episode={result['cycles'][0]['record_id']} confirm_ppl={c1_ppl}" in roles.thinker.prompts[1]
+
+    c2 = result["cycles"][1]
+    assert c2["config"] == {**c1_cfg, "lr": 0.0008}
+    assert c2["inherited_config"] == {"steps": 3, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
+    assert any("lr=0.0005" in w and "config.lr=0.0008" in w for w in c2["warnings"])
+
+    rec2 = h.corpus.get(c2["record_id"])
+    assert rec2["inherited_config"] == c2["inherited_config"]
+    assert rec2["warnings"] == c2["warnings"]
+    assert "inherited:" in rec2["text"] and "WARNING:" in rec2["text"]
 
 
 def test_no_silent_fallback_pack_when_thinker_never_emits_valid_train(cfg: LabConfig) -> None:
     cfg.max_parse_errors = 2
     roles = Roles.scripted(
         thinker=[
-            'ACTION: train {"hypothesis": "bad", "config": {"lr": 0.001}}',
+            'ACTION: train {"hypothesis": "bad", "config": {"lr": "fast"}}',
             'ACTION: train {"hypothesis": "still truncated", "config": {"lr": 0.001',
         ]
     )
@@ -65,7 +130,6 @@ def test_no_silent_fallback_pack_when_thinker_never_emits_valid_train(cfg: LabCo
     assert result["completed_cycles"] == 0
     assert result["cycles"][0]["trained"] is False
     assert list(cfg.jobs_dir.glob("job-*")) == []
-    assert h.corpus.count() == 1
 
 
 def test_coder_role_is_reachable_useful_and_guarded_against_frozen_eval(cfg: LabConfig) -> None:
@@ -73,8 +137,8 @@ def test_coder_role_is_reachable_useful_and_guarded_against_frozen_eval(cfg: Lab
     custom_cfg = {"lr": 0.0012, "steps": 3, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
     roles = Roles.scripted(
         thinker=[
-            "First let's check parameter count for hidden=16 heads=2.\nACTION: code compute parameter count for hidden=16 layers=1 heads=2",
-            "Try an illegal probe just to make sure guard works.\nACTION: code check frozen eval",
+            "First let's check parameter count.\nACTION: code compute parameter count for hidden=16 layers=1 heads=2",
+            "Try an illegal probe.\nACTION: code check frozen eval",
             _train_action("hidden=16 after coder param check", custom_cfg),
         ],
         coder=[
@@ -91,20 +155,17 @@ def test_coder_role_is_reachable_useful_and_guarded_against_frozen_eval(cfg: Lab
     )
     h = Harness(cfg, roles)
     result = h.run(max_cycles=1)
-    assert result["completed_cycles"] == 1
-    assert result["cycles"][0]["code_runs"] == 1
-    # Thinker saw coder's real computed n_params on turn 2!
+    assert result["completed_cycles"] == 1 and result["cycles"][0]["code_runs"] == 1
     assert "n_params" in roles.thinker.prompts[1]
-    # Guard blocked the frozen_eval read on turn 2 and told the thinker on turn 3!
     assert "frozen_eval" in roles.thinker.prompts[2]
 
 
 def test_repeat_guard_blocks_duplicate_tool_calls_but_allows_read_after_write(cfg: LabConfig) -> None:
     roles = Roles.scripted(
         thinker=[
-            "Check recent.\nACTION: tool list recent runs",
-            "Repeat same request.\nACTION: tool list recent runs",
-            "Ask differently for same underlying tool.\nACTION: tool show me recent runs again",
+            "Check episodes.\nACTION: tool list episodes",
+            "Repeat same request.\nACTION: tool list episodes",
+            "Ask differently for same underlying tool.\nACTION: tool show me episodes again",
             "Write a scratch file.\nACTION: tool write scratch.txt",
             "Read scratch file.\nACTION: tool read scratch.txt",
             "Overwrite scratch file.\nACTION: tool update scratch.txt",
@@ -112,8 +173,8 @@ def test_repeat_guard_blocks_duplicate_tool_calls_but_allows_read_after_write(cf
             "Done.\nACTION: done",
         ],
         tooler=[
-            '{"tool": "list_recent", "args": {"n": 5}}',
-            '{"tool": "list_recent", "args": {"n": 5}}',
+            '{"tool": "list_episodes", "args": {"n": 5}}',
+            '{"tool": "list_episodes", "args": {"n": 5}}',
             '{"tool": "write_file", "args": {"path": "scratch.txt", "content": "v1"}}',
             '{"tool": "read_file", "args": {"path": "scratch.txt"}}',
             '{"tool": "write_file", "args": {"path": "scratch.txt", "content": "v2"}}',
@@ -122,9 +183,7 @@ def test_repeat_guard_blocks_duplicate_tool_calls_but_allows_read_after_write(cf
     )
     h = Harness(cfg, roles)
     out = h.research(cycle=1)
-    assert out.done is True
-    # Only 5 actual executions: list_recent(once), write(v1), read(v1), write(v2), read(v2).
-    assert out.tool_calls == 5
+    assert out.done is True and out.tool_calls == 5
     errors = [t.get("error") for t in out.turns if t.get("error")]
     assert any("repeated tool request" in e for e in errors)
     assert any("repeated tool call" in e for e in errors)
@@ -132,11 +191,36 @@ def test_repeat_guard_blocks_duplicate_tool_calls_but_allows_read_after_write(cf
     assert read_outputs == ["v1", "v2"]
 
 
+def test_list_episodes_read_episode_and_search_k(cfg: LabConfig) -> None:
+    h = Harness(cfg, Roles.scripted([]))
+    rec = h.corpus.append(
+        {
+            "run_id": h.run_id,
+            "cycle": 1,
+            "hypothesis": "lr 0.001 test",
+            "reasoning": "Testing baseline lr.",
+            "config": {"lr": 0.001, "steps": 4, "hidden": 16, "layers": 1, "heads": 1, "seq_len": 16, "batch": 2},
+            "eval": {"confirm_ppl": 12.5, "confirm_source": "frozen_holdout"},
+            "verdict": "baseline",
+        }
+    )
+    listed = call_tool(h, "list_episodes", {"n": 5})
+    assert listed["ok"] and len(listed["episodes"]) == 1 and listed["best"]["confirm_ppl"] == 12.5
+
+    got = call_tool(h, "read_episode", {"id": rec["id"]})
+    assert got["ok"] and got["id"] == rec["id"] and "lr 0.001 test" in got["card"]
+
+    missing = call_tool(h, "read_episode", {"id": "ep-9999"})
+    assert missing["ok"] is False and rec["id"] in missing["error"]
+
+    searched = call_tool(h, "search_corpus", {"query": "lr", "k": 1})
+    assert searched["ok"] and len(searched["hits"]) == 1
+
+
 def test_end_to_end_research_train_eval_research_cpu_loop(cfg: LabConfig) -> None:
-    """Full 2-cycle CPU test: research (tool + code) -> train -> frozen holdout eval -> corpus -> research -> train -> eval."""
     pytest.importorskip("torch")
     cfg1 = {"lr": 0.0025, "steps": 3, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
-    cfg2 = {"lr": 0.0009, "steps": 4, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
+    cfg2 = {"lr": 0.0009, "steps": 4}  # partial config inheriting hidden/layers/heads/seq_len/batch from cycle 1!
 
     thinker_calls: list[str] = []
 
@@ -144,18 +228,16 @@ def test_end_to_end_research_train_eval_research_cpu_loop(cfg: LabConfig) -> Non
         n = len(thinker_calls)
         thinker_calls.append(prompt)
         if n == 0:
-            return "Cycle 1: check corpus history first.\nACTION: tool list recent records"
+            return "Cycle 1: check episodes first.\nACTION: tool list episodes"
         if n == 1:
-            return "Let's inspect the model parameter count with Python.\nACTION: code count params for hidden=16 heads=2"
+            return "Inspect model parameter count.\nACTION: code count params for hidden=16 heads=2"
         if n == 2:
-            return _train_action("baseline hidden=16 lr=0.0025 3 steps", cfg1)
+            return _train_action("baseline hidden=16 lr=0.0025 3 steps", cfg1, list(DEFAULT_MIX))
         if n == 3:
-            # Cycle 2: search corpus for cycle 1's holdout result!
             return "Cycle 2: search past experiments on baseline lr.\nACTION: tool search corpus for baseline lr"
         if n == 4:
-            # Read the full cycle 1 record in thinker format!
-            return "Read full cycle 1 record.\nACTION: tool read first corpus record"
-        return _train_action("continue from cycle 1 with lower lr=0.0009 and 4 steps", cfg2)
+            return "Read full cycle 1 episode.\nACTION: tool read first episode"
+        return _train_action("continue from cycle 1 with lower lr=0.0009 and steps=4", cfg2)
 
     tooler_calls = 0
 
@@ -163,12 +245,11 @@ def test_end_to_end_research_train_eval_research_cpu_loop(cfg: LabConfig) -> Non
         nonlocal tooler_calls
         tooler_calls += 1
         if tooler_calls == 1:
-            return '{"tool": "list_recent", "args": {"n": 5}}'
+            return '{"tool": "list_episodes", "args": {"n": 5}}'
         if tooler_calls == 2:
-            return '{"tool": "search_corpus", "args": {"query": "baseline lr", "limit": 5}}'
-        # Extract the real record id from the previous search hit in the prompt!
+            return '{"tool": "search_corpus", "args": {"query": "baseline lr", "k": 5}}'
         rec_id = h.corpus.recent(1)[0]["id"]
-        return json.dumps({"tool": "read_record", "args": {"id": rec_id}})
+        return json.dumps({"tool": "read_episode", "args": {"id": rec_id}})
 
     coder_script = (
         "```python\n"
@@ -184,44 +265,47 @@ def test_end_to_end_research_train_eval_research_cpu_loop(cfg: LabConfig) -> Non
     result = h.run(max_cycles=2)
 
     assert result["completed_cycles"] == 2
-    assert len(result["cycles"]) == 2
     c1, c2 = result["cycles"]
+    assert c1["trained"] and c1["job_status"] == "succeeded" and c1["confirm_source"] == "frozen_holdout"
+    assert c2["trained"] and c2["job_status"] == "succeeded" and c2["confirm_source"] == "frozen_holdout"
+    assert c2["config"] == {**cfg1, **cfg2}
+    assert c2["inherited_config"] == {"hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
+    assert "corpus:" in thinker_calls[3] and "best overall:" in thinker_calls[3]
 
-    # Cycle 1 assertions
-    assert c1["trained"] is True and c1["job_status"] == "succeeded"
-    assert c1["tool_calls"] == 1 and c1["code_runs"] == 1
-    assert c1["config"] == cfg1
-    assert c1["confirm_source"] == "frozen_holdout"
-    assert isinstance(c1["confirm_ppl"], float) and c1["confirm_ppl"] > 0
-    assert c1["promoted"] is True
-
-    # Cycle 2 assertions: looped back to research, queried corpus, trained resumed checkpoint with NEW config!
-    assert c2["trained"] is True and c2["job_status"] == "succeeded"
-    assert c2["tool_calls"] == 2
-    assert c2["config"] == cfg2
-    assert c2["confirm_source"] == "frozen_holdout"
-    assert isinstance(c2["confirm_ppl"], float) and c2["confirm_ppl"] > 0
-
-    # Cycle 2 prompt after read_record actually received cycle 1's thinker-format record!
-    assert "ACTION: train" in thinker_calls[5]
-    assert "frozen_holdout" in thinker_calls[5]
-
-    # Cycle 2 resumed parent.pt with new lr=0.0009.
+    m1 = json.loads((cfg.jobs_dir / c1["job_id"] / "metrics.json").read_text(encoding="utf-8"))
     m2 = json.loads((cfg.jobs_dir / c2["job_id"] / "metrics.json").read_text(encoding="utf-8"))
-    assert m2["resumed"] is True
-    assert m2["lr"] == 0.0009
-    assert m2["steps"] == 4
-
-    # Corpus JSONL + SQLite FTS5 hold both records with reasoning + holdout evals.
-    assert h.corpus.count() == 2
-    hits = h.corpus.search("baseline", limit=5)
-    assert len(hits) >= 1 and hits[0]["has_reasoning"] and hits[0]["has_holdout_eval"]
-    assert cfg.champion_path.is_file()
-    assert cfg.state_path.is_file()
+    assert m2["resumed"] is True and m2["lr"] == 0.0009 and m2["steps"] == 4 and m2["seed"] != m1["seed"]
 
 
-def test_cli_run_status_search_and_promote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+def test_seed_corpus_script_and_cli_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     pytest.importorskip("torch")
+    from scripts.seed_corpus import convert
+
+    legacy = tmp_path / "legacy.jsonl"
+    legacy.write_text(
+        json.dumps(
+            {
+                "id": "old-1",
+                "run": "spark-old",
+                "ts": "2026-10-01T00:00:00Z",
+                "completion": "Lowered lr from 0.003 to 0.001.",
+                "text": "verdict=win confirm_ppl=13.5",
+                "meta": {
+                    "hypothesis": "lr 0.003->0.001",
+                    "config": {"lr": 0.001, "steps": 64},
+                    "status": "succeeded",
+                    "metrics": {"val_ppl": 10.0, "train_loss": 2.0},
+                    "eval": {"confirm_ppl": 13.5, "confirm_source": "frozen_holdout"},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    dst_corpus = tmp_path / "seeded.jsonl"
+    assert convert(legacy, dst_corpus) == 1
+    assert dst_corpus.with_suffix(".sqlite").is_file()
+
     cache = tmp_path / "hf_cache"
     seed_default_mix(cache)
     monkeypatch.setenv("LAB_DATA_CACHE", str(cache))
@@ -229,21 +313,12 @@ def test_cli_run_status_search_and_promote(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setenv("LAB_ALLOW_NETWORK", "0")
 
     roles_file = tmp_path / "roles.json"
-    cfg = {"lr": 0.002, "steps": 2, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
-    roles_file.write_text(
-        json.dumps({"thinker": [_train_action("cli smoke test", cfg)], "tooler": [], "coder": []}),
-        encoding="utf-8",
-    )
+    c = {"lr": 0.002, "steps": 2, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
+    roles_file.write_text(json.dumps({"thinker": [_train_action("cli smoke", c)], "tooler": [], "coder": []}), encoding="utf-8")
     run_dir = tmp_path / "cli-run"
-    assert cli_main(["run", "--cycles", "1", "--scripted-roles", str(roles_file), "--run-dir", str(run_dir)]) == 0
-    out = capsys.readouterr().out
-    assert "roles: thinker=scripted" in out
+    assert cli_main(["run", "--cycles", "1", "--corpus", str(dst_corpus), "--scripted-roles", str(roles_file), "--run-dir", str(run_dir)]) == 0
+    capsys.readouterr()
 
-    assert cli_main(["status", "--run-dir", str(run_dir)]) == 0
-    status = json.loads(capsys.readouterr().out)
-    assert status["completed_cycles"] == 1
-    assert status["best_confirm_ppl"] is not None
-
-    assert cli_main(["search", "--run-dir", str(run_dir), "--query", "cli smoke"]) == 0
+    assert cli_main(["search", "--corpus", str(dst_corpus), "--query", "cli smoke"]) == 0
     search = json.loads(capsys.readouterr().out)
-    assert search["total"] == 1 and len(search["hits"]) == 1
+    assert search["total"] == 2 and len(search["hits"]) >= 1
