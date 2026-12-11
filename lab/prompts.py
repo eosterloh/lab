@@ -66,7 +66,12 @@ def _summarize_output(role: str, tool: str | None, turn: dict[str, Any], limit: 
     if not isinstance(out, dict):
         return _clip_lines(str(out).splitlines() or [str(out)], limit)
     if out.get("ok") is False and out.get("error"):
-        return _clip_lines([f"error: {out['error']}"], limit)
+        err_lines = [f"error: {out['error']}"]
+        if isinstance(out.get("episodes"), list) and out["episodes"]:
+            err_lines.extend(
+                f"{r.get('id')} ppl={r.get('confirm_ppl')} {_fmt_cfg(r.get('config'))}" for r in out["episodes"]
+            )
+        return _clip_lines(err_lines, limit)
 
     # list_episodes / list_recent -> one line per episode: id ppl config
     rows = out.get("episodes") if isinstance(out.get("episodes"), list) else out.get("records")

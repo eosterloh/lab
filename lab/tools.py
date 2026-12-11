@@ -103,6 +103,23 @@ def _read_record(h: Any, args: Args) -> dict[str, Any]:
     )
 
 
+def _recent_episode_rows(h: Any, n: int) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": r["id"],
+            "run_id": r["run_id"],
+            "cycle": r["cycle"],
+            "title": r.get("hypothesis") or r.get("verdict") or "",
+            "config": r.get("config"),
+            "confirm_ppl": (r.get("eval") or {}).get("confirm_ppl"),
+            "confirm_source": (r.get("eval") or {}).get("confirm_source"),
+            "status": (r.get("train") or {}).get("status"),
+            "verdict": r.get("verdict"),
+        }
+        for r in h.corpus.recent(n)
+    ]
+
+
 def _list_episodes(h: Any, args: Args) -> dict[str, Any]:
     n = _int_arg(args, "n", 12, lo=1, hi=50)
     query = str(args.get("query") or "").strip()
@@ -122,21 +139,7 @@ def _list_episodes(h: Any, args: Args) -> dict[str, Any]:
             for r in hits
         ]
     else:
-        rows = h.corpus.recent(n)
-        episodes = [
-            {
-                "id": r["id"],
-                "run_id": r["run_id"],
-                "cycle": r["cycle"],
-                "title": r.get("hypothesis") or r.get("verdict") or "",
-                "config": r.get("config"),
-                "confirm_ppl": (r.get("eval") or {}).get("confirm_ppl"),
-                "confirm_source": (r.get("eval") or {}).get("confirm_source"),
-                "status": (r.get("train") or {}).get("status"),
-                "verdict": r.get("verdict"),
-            }
-            for r in rows
-        ]
+        episodes = _recent_episode_rows(h, n)
     best = h.corpus.best_holdout(run_id=h.run_id) or h.corpus.best_holdout()
     best_summary = (
         {
@@ -155,11 +158,10 @@ def _list_episodes(h: Any, args: Args) -> dict[str, Any]:
 def _read_episode(h: Any, args: Args) -> dict[str, Any]:
     ep_id = str(args.get("id") or "").strip()
     if not ep_id:
-        return _err("id is required")
+        return _err("id is required", episodes=_recent_episode_rows(h, 6))
     rec = h.corpus.get(ep_id)
     if rec is None:
-        avail = [r["id"] for r in h.corpus.recent(6)]
-        return _err(f"unknown episode {ep_id!r}; recent valid ids: {avail}")
+        return _err(f"unknown episode {ep_id!r}", episodes=_recent_episode_rows(h, 6))
     return _ok(
         id=rec["id"],
         run_id=rec["run_id"],

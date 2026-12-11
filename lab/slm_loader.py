@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import os
+import re
 import threading
 from typing import Any
 
@@ -16,6 +17,7 @@ import torch.nn.functional as F
 
 _CACHE: dict[tuple[str, str], SLMRole] = {}
 _LOCK = threading.Lock()
+_CFG_OPEN = re.compile(r'"config"\s*:\s*\{')
 
 PREFILL = {"tooler": "{", "coder": "```python\n"}
 
@@ -61,6 +63,18 @@ def _closed(text: str) -> int | None:
     return None
 
 
+def _config_comma_end(rest: str, j: int) -> int | None:
+    """Index right after the first balanced `"config": {...}` when followed by `,` (key-repeat loop)."""
+    m = _CFG_OPEN.search(rest, j)
+    if not m:
+        return None
+    ce = _closed(rest[m.end() - 1 :])
+    if not ce:
+        return None
+    end = m.end() - 1 + ce
+    return end if rest[end:].lstrip().startswith(",") else None
+
+
 def _thinker_end(text: str) -> int | None:
     i = text.rfind("ACTION:")
     if i < 0:
@@ -71,7 +85,10 @@ def _thinker_end(text: str) -> int | None:
         if j < 0:
             return None
         e = _closed(rest[j:])
-        return i + j + e if e else None
+        if e:
+            return i + j + e
+        ce = _config_comma_end(rest, j)
+        return i + ce if ce else None
     nl = rest.find("\n")
     return i + nl if nl >= 0 else None
 
@@ -89,7 +106,22 @@ def _cut(role: str | None, text: str) -> str:
         body = text[len(PREFILL["coder"]) :]
         k = body.find("\n```")
         return PREFILL["coder"] + (body[:k] if k >= 0 else body) + "\n```"
-    e = _closed(text) if role == "tooler" else _thinker_end(text)
+    if role == "tooler":
+        e = _closed(text)
+        return text[:e] if e else text
+    i = text.rfind("ACTION:")
+    if i >= 0:
+        rest = text[i:]
+        if rest[7:].strip().lower().startswith("train"):
+            j = rest.find("{")
+            if j >= 0:
+                e = _closed(rest[j:])
+                if e:
+                    return text[: i + j + e]
+                ce = _config_comma_end(rest, j)
+                if ce:
+                    return text[: i + ce] + "}"
+    e = _thinker_end(text)
     return text[:e] if e else text
 
 

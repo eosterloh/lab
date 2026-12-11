@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 import json
+import re
+from typing import Any
 
 from lab.config import LabConfig
 from lab.corpus import Corpus
@@ -36,6 +37,11 @@ _CONFIG_PREFILL = 'ACTION: train {"hypothesis": "explore new training config", "
 _CORPUS_SEED_MAX_CHARS = 360
 _EVAL_SUITE_ID = "core"
 _EVAL_SUITE_VERSION = 1
+_LEGACY_EP_RE = re.compile(r"\b(?:vs\.?\s+|resume\s+|from\s+)?ep-\d+(?:-[a-z0-9-]+)?\b", re.IGNORECASE)
+
+
+def _strip_legacy_ep_ids(text: str) -> str:
+    return re.sub(r"\s{2,}", " ", _LEGACY_EP_RE.sub("", text)).strip(" ,;:-")
 
 
 def _seed_tier(hit: dict[str, Any]) -> str | None:
@@ -232,7 +238,10 @@ class Harness:
                 lines.append(f"- {h['id']} ppl={h['confirm_ppl']} {_fmt_cfg(h.get('config'))} :: {str(h.get('hypothesis') or '')[:70]}")
         else:
             for h in legacy_hits[:3]:
-                lines.append(f"- [legacy] {h['id']} {_fmt_cfg(h.get('config'))} :: {str(h.get('hypothesis') or '')[:70]}")
+                lid = _strip_legacy_ep_ids(str(h.get("id") or ""))
+                hyp = _strip_legacy_ep_ids(str(h.get("hypothesis") or ""))[:70]
+                prefix = f"- [legacy] {lid} " if lid else "- [legacy] "
+                lines.append(f"{prefix}{_fmt_cfg(h.get('config'))} :: {hyp}")
         ctx["corpus_seeds"] = _clip_lines(lines, _CORPUS_SEED_MAX_CHARS)
         ctx["max_tool_calls"] = self.cfg.max_tool_calls
         return ctx

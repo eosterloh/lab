@@ -43,7 +43,7 @@ def _improved_on_parent(rec: dict[str, Any], prev_ppl: float | None) -> tuple[bo
 
 
 def _followed_by_block(turns: list[dict[str, Any]], idx: int) -> bool:
-    """True when the next turn in the same round is a harness error or repeat-guard block."""
+    """True when the next turn in the same round is a harness error or a failed/blocked tooler turn."""
     if idx + 1 >= len(turns):
         return False
     nxt = turns[idx + 1]
@@ -51,8 +51,12 @@ def _followed_by_block(turns: list[dict[str, Any]], idx: int) -> bool:
         return False
     if nxt.get("role") == "harness" and nxt.get("error"):
         return True
-    if nxt.get("role") == "tooler" and nxt.get("ok") is False and "repeated" in str(nxt.get("error") or "").lower():
-        return True
+    if nxt.get("role") == "tooler":
+        if nxt.get("ok") is False or nxt.get("error"):
+            return True
+        out = nxt.get("output")
+        if isinstance(out, dict) and out.get("error"):
+            return True
     return False
 
 
@@ -90,6 +94,7 @@ def export_sft(inputs: list[Path], dst: Path, *, only_improved: bool = False) ->
                                 continue
                             seen.add(key)
                             row: dict[str, Any] = {
+                                "role": "thinker",
                                 "prompt": prompt,
                                 "completion": completion,
                                 "action": action,

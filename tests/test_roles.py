@@ -149,6 +149,10 @@ def test_slm270_checkpoint_loads_by_default_and_kv_cache_matches_full_forward(tm
     assert _cut("thinker", 'reason\nACTION: train {"hypothesis": "x", "config": {"lr": 0.001}} trailing') == (
         'reason\nACTION: train {"hypothesis": "x", "config": {"lr": 0.001}}'
     )
+    # Early stop and clean close when "config": {...} closes followed by ',' (key-repeat loop).
+    looping = 'ACTION: train {"hypothesis": "x", "config": {"lr": 0.0005}, "hypothesis": "x"'
+    assert _done("thinker", looping)
+    assert _cut("thinker", looping) == 'ACTION: train {"hypothesis": "x", "config": {"lr": 0.0005}}'
 
 
 def test_unsupported_checkpoint_format_raises_clearly(tmp_path: Path) -> None:

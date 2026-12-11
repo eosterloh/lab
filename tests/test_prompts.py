@@ -144,3 +144,16 @@ def test_observation_includes_warnings_when_present() -> None:
     obs = _observation(ctx)
     assert "warning: from-scratch proposal shrinks model vs run best" in obs
 
+
+def test_format_transcript_surfaces_recent_episodes_on_read_episode_error() -> None:
+    out = {
+        "ok": False,
+        "error": "unknown episode 'ep-0005'",
+        "episodes": [
+            {"id": "run:c0001:0001", "confirm_ppl": 22.13, "config": {"lr": 0.001, "steps": 64, "hidden": 32, "layers": 1, "heads": 1, "seq_len": 32}},
+        ],
+    }
+    text = format_transcript([{"role": "tooler", "round": 1, "tool": "read_episode", "ok": False, "output": out}])
+    assert "error: unknown episode 'ep-0005'" in text
+    assert "run:c0001:0001 ppl=22.13 lr=0.001 steps=64" in text
+
