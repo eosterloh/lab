@@ -10,6 +10,7 @@ from lab.protocol import (
     CodeAction,
     ParseError,
     ThinkerAction,
+    check_from_scratch_regression,
     check_hypothesis_config_mismatch,
     parse_thinker_turn,
     parse_tool_call,
@@ -155,3 +156,30 @@ def test_tooler_and_coder_parsers() -> None:
     c3 = CodeAction.parse("import json\nprint(json.dumps({'ok': True}))", "raw.py")
     assert c3 is not None and c3.path == "raw.py" and c3.run is True
     assert CodeAction.parse("this is not valid python {{{", "x.py") is None
+
+
+def test_duplicate_keys_in_train_json_are_rejected_with_parse_error() -> None:
+    dup_cfg = 'ACTION: train {"hypothesis": "heads 1->16", "config": {"hidden": 64, "heads": 16, "heads": 1}}'
+    res = parse_thinker_turn(dup_cfg, parent_config=BASE_LAB_CONFIG)
+    assert isinstance(res, ParseError)
+    assert res.kind == "duplicate_key"
+    assert "duplicate JSON key" in res.message and "heads" in res.message
+
+    dup_top = 'ACTION: train {"hypothesis": "a", "hypothesis": "b", "config": {"lr": 0.0005}}'
+    res2 = parse_thinker_turn(dup_top, parent_config=BASE_LAB_CONFIG)
+    assert isinstance(res2, ParseError) and res2.kind == "duplicate_key" and "hypothesis" in res2.message
+
+
+def test_from_scratch_regression_warnings() -> None:
+    best = {"lr": 0.001, "steps": 64, "hidden": 32, "layers": 1, "heads": 1, "seq_len": 32, "batch": 8}
+    # Shrunk model + far fewer steps from scratch -> warns on both.
+    shrunk = {**best, "hidden": 16, "steps": 4}
+    w = check_from_scratch_regression(shrunk, best, best)
+    assert any("shrinks model" in x for x in w) and any("far fewer steps" in x for x in w)
+
+    # Resumed (same arch) with fewer steps -> no from-scratch warning.
+    assert check_from_scratch_regression({**best, "steps": 8}, best, best) == []
+
+    # Larger from-scratch model with full steps -> no warning.
+    assert check_from_scratch_regression({**best, "hidden": 64, "steps": 64}, best, best) == []
+

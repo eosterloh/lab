@@ -322,3 +322,88 @@ def test_seed_corpus_script_and_cli_smoke(tmp_path: Path, monkeypatch: pytest.Mo
     assert cli_main(["search", "--corpus", str(dst_corpus), "--query", "cli smoke"]) == 0
     search = json.loads(capsys.readouterr().out)
     assert search["total"] == 2 and len(search["hits"]) >= 1
+
+
+def test_reask_and_forced_choice_at_two_parse_errors_are_logged_and_save_cycle(cfg: LabConfig, capsys) -> None:
+    pytest.importorskip("torch")
+    cfg.max_rounds = 12
+    cfg.max_parse_errors = 4
+    custom_cfg = {"lr": 0.0013, "steps": 2, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
+    roles = Roles.scripted(
+        thinker=[
+            # Round 1: missing ACTION + reask also misses ACTION -> consecutive_parse_errors=1
+            "Rambling 1 without action.",
+            "Still rambling 1 without action.",
+            # Round 2: missing ACTION + reask misses -> consecutive_parse_errors=2 -> triggers forced train/done!
+            "Rambling 2 without action.",
+            "Still rambling 2 without action.",
+            # Forced train/done reply rescues the cycle well before round 12 and before abort at 4!
+            _train_action("rescued by forced train/done lr=0.0013", custom_cfg),
+        ]
+    )
+    h = Harness(cfg, roles)
+    result = h.run(max_cycles=1)
+    out = capsys.readouterr().out
+
+    assert result["completed_cycles"] == 1
+    assert result["cycles"][0]["trained"] is True and result["cycles"][0]["config"] == custom_cfg
+    assert "reask (missing_action)" in out
+    assert "forced train/done (parse_errors=2) -> train" in out
+
+    rec = h.corpus.recent(1)[0]
+    events = [t.get("event") for t in rec["turns"] if t.get("event")]
+    assert "missing_action" in events and "reask" in events and "forced_choice" in events
+    forced_turn = next(t for t in rec["turns"] if t.get("event") == "forced_choice")
+    assert forced_turn["trigger"] == "parse_errors=2" and "ACTION: train" in forced_turn["raw"]
+
+
+def test_duplicate_key_rejected_and_coder_crash_summarized_to_last_line(cfg: LabConfig) -> None:
+    pytest.importorskip("torch")
+    clean_cfg = {"lr": 0.0014, "steps": 2, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
+    roles = Roles.scripted(
+        thinker=[
+            "Run quick probe.\nACTION: code inspect config",
+            'Try duplicate heads.\nACTION: train {"hypothesis": "heads 2->4", "config": {"hidden": 16, "heads": 4, "heads": 2}}',
+            _train_action("fixed heads=2 lr=0.0014", clean_cfg),
+        ],
+        coder=["```python\nprint(config['lr'])\n```\n"],
+    )
+    h = Harness(cfg, roles)
+    result = h.run(max_cycles=1)
+
+    assert result["completed_cycles"] == 1 and result["cycles"][0]["config"] == clean_cfg
+    # Thinker saw crisp NameError line (not mid-JSON traceback).
+    assert "error rc=1 (c1_r1.py): NameError: name 'config' is not defined" in roles.thinker.prompts[1]
+    assert "Traceback (most recent call last)" not in roles.thinker.prompts[1]
+    # Thinker saw duplicate JSON key ParseError on turn 3.
+    assert "duplicate JSON key" in roles.thinker.prompts[2] and "heads" in roles.thinker.prompts[2]
+
+
+def test_from_scratch_smaller_model_or_fewer_steps_warns_without_blocking(cfg: LabConfig, capsys) -> None:
+    pytest.importorskip("torch")
+    c1_cfg = {"lr": 0.002, "steps": 6, "hidden": 32, "layers": 1, "heads": 1, "seq_len": 16, "batch": 2}
+    c2_cfg = {"lr": 0.001, "steps": 2, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
+    roles = Roles.scripted(
+        thinker=[
+            _train_action("baseline hidden=32 steps=6", c1_cfg),
+            _train_action("from-scratch shrink hidden=16 steps=2", c2_cfg),
+            "Done.\nACTION: done",
+        ]
+    )
+    h = Harness(cfg, roles)
+    result = h.run(max_cycles=3)
+    out = capsys.readouterr().out
+
+    assert result["completed_cycles"] == 2
+    c2 = result["cycles"][1]
+    assert c2["trained"] is True and c2["config"] == c2_cfg
+    assert any("shrinks model" in w for w in c2["warnings"])
+    assert any("far fewer steps" in w for w in c2["warnings"])
+    assert "WARNING: from-scratch proposal shrinks model" in out
+
+    # Cycle 3 observation lists both trained configs with their ppl and surfaces cycle 2's warnings.
+    c3_prompt = roles.thinker.prompts[2]
+    assert f"confirm_ppl={result['cycles'][0]['confirm_ppl']}" in c3_prompt and "hidden=32" in c3_prompt
+    assert f"confirm_ppl={c2['confirm_ppl']}" in c3_prompt and "hidden=16" in c3_prompt
+    assert "warning: from-scratch proposal shrinks model" in c3_prompt
+
