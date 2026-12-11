@@ -56,6 +56,7 @@ def sandbox_env(job_dir: Path) -> dict[str, str]:
         "CUDA_VISIBLE_DEVICES": "",
     }
     if env["LAB_TRAIN_DEVICE"].strip().lower() in {"cuda", "gpu"}:
+        env.pop("CUDA_VISIBLE_DEVICES")  # the "" default above hides every GPU; inherit below if the parent set one
         for key in (
             "CUDA_VISIBLE_DEVICES",
             "CUDA_HOME",
