@@ -221,7 +221,9 @@ def test_list_episodes_read_episode_and_search_k(cfg: LabConfig) -> None:
     assert got["ok"] and got["id"] == rec["id"] and "lr 0.001 test" in got["card"]
 
     missing = call_tool(h, "read_episode", {"id": "ep-9999"})
-    assert missing["ok"] is False and rec["id"] in missing["error"]
+    assert missing["ok"] is False and "ep-9999" in missing["error"]
+    assert isinstance(missing.get("episodes"), list) and len(missing["episodes"]) == 1
+    assert missing["episodes"][0]["id"] == rec["id"] and missing["episodes"][0]["confirm_ppl"] == 12.5
 
     searched = call_tool(h, "search_corpus", {"query": "lr", "k": 1})
     assert searched["ok"] and len(searched["hits"]) == 1
@@ -511,7 +513,7 @@ def test_corpus_seeds_fall_back_to_legacy_and_drop_explicit_foreign_suite(cfg: L
         {
             "run_id": "legacy-seed",
             "cycle": 1,
-            "hypothesis": "lower lr 0.0005 improved steps",
+            "hypothesis": "lower lr 0.0005 vs ep-0005 and resume ep-0035 improved steps",
             "reasoning": "Legacy run notes.",
             "config": {"lr": 0.0005, "steps": 64, "hidden": 32, "layers": 1, "heads": 1, "seq_len": 32, "batch": 8},
             "eval": {"confirm_ppl": 14.0067, "confirm_source": "frozen_holdout"},
@@ -533,7 +535,8 @@ def test_corpus_seeds_fall_back_to_legacy_and_drop_explicit_foreign_suite(cfg: L
     seeds = ctx["corpus_seeds"]
     assert len(seeds) <= 360
     assert "[legacy] legacy-seed:" in seeds and "lr=0.0005" in seeds
-    # Raw foreign ppl must not leak, and explicitly different suite is dropped.
+    # Legacy ep-NNNN references and raw foreign ppl must not leak; explicit foreign suite is dropped.
+    assert "ep-0005" not in seeds and "ep-0035" not in seeds
     assert "14.0067" not in seeds
     assert "foreign-suite" not in seeds and "9.99" not in seeds
     assert ctx["last_eval"] is None
@@ -595,7 +598,9 @@ def test_export_thinker_sft_excludes_blocked_turns_and_filters_only_improved(cfg
                 {"role": "harness", "round": 2, "error": "repeated tool request; use the earlier result"},
                 {"role": "thinker", "round": 3, "prompt": "p3", "raw": "dup2\nACTION: tool show episodes", "parsed_action": "tool", "error_kind": None},
                 {"role": "tooler", "round": 3, "tool": "list_episodes", "ok": False, "error": "repeated tool call list_episodes"},
-                {"role": "thinker", "round": 4, "prompt": "p4", "raw": 'train\nACTION: train {"hypothesis":"base","config":{"lr":0.002}}', "parsed_action": "train", "error_kind": None},
+                {"role": "thinker", "round": 4, "prompt": "p_err", "raw": "bad id\nACTION: tool read episode ep-0005", "parsed_action": "tool", "error_kind": None},
+                {"role": "tooler", "round": 4, "tool": "read_episode", "ok": False, "output": {"ok": False, "error": "unknown episode 'ep-0005'", "episodes": []}},
+                {"role": "thinker", "round": 5, "prompt": "p4", "raw": 'train\nACTION: train {"hypothesis":"base","config":{"lr":0.002}}', "parsed_action": "train", "error_kind": None},
             ],
         }
     )
@@ -637,9 +642,10 @@ def test_export_thinker_sft_excludes_blocked_turns_and_filters_only_improved(cfg
     all_out = tmp_path / "all.jsonl"
     counts_all = export_sft([cfg.corpus_path], all_out, only_improved=False)
     rows_all = [json.loads(line) for line in all_out.read_text(encoding="utf-8").splitlines()]
-    # Both blocked turns (p2, p3) must be excluded -> 6 valid turns left across cycles 1-3.
+    # Blocked turns (p2, p3) AND failed tool turn (p_err) must be excluded; every row carries role="thinker".
     assert counts_all["exported"] == 6
     assert [r["prompt"] for r in rows_all] == ["p1", "p4", "p5", "p6", "p7", "p8"]
+    assert all(r["role"] == "thinker" for r in rows_all)
 
     imp_out = tmp_path / "improved.jsonl"
     counts_imp = export_sft([cfg.corpus_path], imp_out, only_improved=True)
@@ -647,4 +653,26 @@ def test_export_thinker_sft_excludes_blocked_turns_and_filters_only_improved(cfg
     # Only cycle 2 (improved_on_parent=True) turns exported -> p5 and p6 only!
     assert counts_imp["exported"] == 2 and counts_imp["improved"] == 1
     assert [r["prompt"] for r in rows_imp] == ["p5", "p6"]
+    assert all(r["role"] == "thinker" for r in rows_imp)
+
+
+def test_forced_prefill_recovers_looping_train_json_and_trains_cycle(cfg: LabConfig) -> None:
+    pytest.importorskip("torch")
+    cfg.max_rounds = 1
+    looping_cont = (
+        'Test lr 0.0015", '
+        '"config": {"batch": 2, "heads": 2, "hidden": 16, "layers": 1, "lr": 0.0015, "seq_len": 16, "steps": 2}, '
+        '"hypothesis": "Test lr 0.0015", "config": {"lr": 0.0'
+    )
+    roles = Roles.scripted(
+        thinker=[
+            "Check episodes.\nACTION: tool list episodes",
+            looping_cont,
+        ]
+    )
+    h = Harness(cfg, roles)
+    result = h.run(max_cycles=1)
+    assert result["completed_cycles"] == 1
+    c1 = result["cycles"][0]
+    assert c1["trained"] is True and c1["config"]["lr"] == 0.0015 and c1["config"]["steps"] == 2
 

@@ -170,6 +170,35 @@ def test_duplicate_keys_in_train_json_are_rejected_with_parse_error() -> None:
     assert isinstance(res2, ParseError) and res2.kind == "duplicate_key" and "hypothesis" in res2.message
 
 
+def test_recovers_first_complete_train_json_when_model_repeats_keys_after_config() -> None:
+    # Exact Spark run f pattern: valid hypothesis + balanced config, then repeating keys truncated at max_new_tokens.
+    looped = (
+        'ACTION: train {"hypothesis": "Test learning rate", '
+        '"config": {"batch": 8, "heads": 1, "hidden": 32, "layers": 1, "lr": 0.0005, "seq_len": 32, "steps": 64}, '
+        '"hypothesis": "Test learning rate", "config": {"lr": 0.0'
+    )
+    act = parse_thinker_turn(looped, parent_config=BASE_LAB_CONFIG)
+    assert isinstance(act, ThinkerAction)
+    assert act.kind == "train" and act.hypothesis == "Test learning rate"
+    assert act.config["lr"] == 0.0005 and act.config["steps"] == 64
+    assert "json" in act.repairs
+
+    # Also recovers when outer brace eventually closed after repeating outer keys.
+    looped_closed = (
+        'ACTION: train {"hypothesis": "first", "config": {"lr": 0.0008, "steps": 32}, '
+        '"hypothesis": "second", "config": {"lr": 0.002}}'
+    )
+    act2 = parse_thinker_turn(looped_closed, parent_config=BASE_LAB_CONFIG)
+    assert isinstance(act2, ThinkerAction) and act2.hypothesis == "first" and act2.config["lr"] == 0.0008
+
+    # Still rejects duplicate keys INSIDE config even when trailing keys repeat.
+    dup_inside = (
+        'ACTION: train {"hypothesis": "bad", "config": {"hidden": 64, "heads": 16, "heads": 1}, "hypothesis": "loop'
+    )
+    bad = parse_thinker_turn(dup_inside, parent_config=BASE_LAB_CONFIG)
+    assert isinstance(bad, ParseError) and bad.kind == "duplicate_key" and "heads" in bad.message
+
+
 def test_from_scratch_regression_warnings() -> None:
     best = {"lr": 0.001, "steps": 64, "hidden": 32, "layers": 1, "heads": 1, "seq_len": 32, "batch": 8}
     # Shrunk model + far fewer steps from scratch -> warns on both.
