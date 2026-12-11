@@ -104,3 +104,43 @@ def test_tooler_and_coder_prompts_match_sft_layout_byte_for_byte() -> None:
         "observation:\n"
     )
     assert cp.endswith(f"\n\ntranscript (last 6 turns):\n{format_transcript(turns)}\n\n\n")
+
+
+def test_format_transcript_summarizes_list_episodes_at_record_boundaries_never_mid_json() -> None:
+    episodes = [
+        {
+            "id": f"ep-{i:04d}",
+            "confirm_ppl": round(10.0 + i * 0.5, 2),
+            "config": {"lr": 0.001, "steps": 64 + i, "hidden": 32, "layers": 1, "heads": 1, "seq_len": 32, "batch": 8},
+            "title": "very long hypothesis text " * 10,
+        }
+        for i in range(1, 20)
+    ]
+    text = format_transcript([{"role": "tooler", "round": 1, "tool": "list_episodes", "output": {"ok": True, "episodes": episodes}}])
+    lines = text.splitlines()
+    assert lines[0] == "[round 1] tooler -> list_episodes:"
+    assert len(lines) >= 2
+    assert "{" not in text and "}" not in text
+    for ln in lines[1:]:
+        assert "ep-" in ln and "ppl=" in ln and "seq_len=32" in ln
+
+
+def test_format_transcript_condenses_coder_traceback_to_last_error_line() -> None:
+    tb = (
+        "Traceback (most recent call last):\n"
+        '  File "/tmp/sandbox/c5_r1.py", line 12, in <module>\n'
+        "    print(config['lr'])\n"
+        "NameError: name 'config' is not defined\n"
+    )
+    text = format_transcript(
+        [{"role": "coder", "round": 5, "tool": "write_and_run", "ok": False, "output": {"path": "c5_r1.py", "returncode": 1, "stdout": "", "stderr": tb}}]
+    )
+    assert text == "[round 5] coder -> write_and_run: error rc=1 (c5_r1.py): NameError: name 'config' is not defined"
+
+
+def test_observation_includes_warnings_when_present() -> None:
+    ctx = _sample_ctx()
+    ctx["last_warnings"] = ["from-scratch proposal shrinks model vs run best"]
+    obs = _observation(ctx)
+    assert "warning: from-scratch proposal shrinks model vs run best" in obs
+
