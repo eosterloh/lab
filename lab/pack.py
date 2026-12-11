@@ -5,16 +5,110 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 import json
+import math
 
 MAX_TRAIN_HOURS = 3.5
-TRAINERS = frozenset({"dummy", "tinytrain", "lab"})
+TRAINERS = frozenset({"lab", "tinytrain"})
+LAB_REQUIRED_CONFIG_KEYS = ("lr", "steps", "hidden", "layers", "heads", "seq_len", "batch")
+LAB_OPTIONAL_CONFIG_KEYS = ("seed",)
+LAB_CONFIG_KEYS = LAB_REQUIRED_CONFIG_KEYS + LAB_OPTIONAL_CONFIG_KEYS
+_INT_KEYS = frozenset({"steps", "hidden", "layers", "heads", "seq_len", "batch", "seed"})
+
+
+def _parse_number(key: str, raw: Any) -> tuple[int | float, str | None]:
+    """Parse a required numeric config value. Coerces numeric strings visibly; rejects everything else."""
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError(f"config.{key} must be a number, got {raw!r}")
+    repaired: str | None = None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or (s.startswith("<") and s.endswith(">")):
+            raise ValueError(f"config.{key} is {raw!r}, not a number")
+        try:
+            num = float(s)
+        except ValueError as e:
+            raise ValueError(f"config.{key} is {raw!r}, not a number") from e
+        repaired = f"coerced {raw!r}"
+    elif isinstance(raw, (int, float)):
+        num = float(raw)
+    else:
+        raise ValueError(f"config.{key} must be a number, got {type(raw).__name__}")
+    if not math.isfinite(num):
+        raise ValueError(f"config.{key} must be finite, got {raw!r}")
+    if key in _INT_KEYS:
+        if num != int(num):
+            raise ValueError(f"config.{key} must be an integer, got {raw!r}")
+        val: int | float = int(num)
+    else:
+        val = float(num)
+    if repaired is not None:
+        repaired = f"{repaired} -> {val}"
+    return val, repaired
+
+
+def validate_lab_config(raw: Any) -> tuple[dict[str, Any], dict[str, str]]:
+    """Strictly validate a lab trainer config without silently defaulting any key.
+
+    Returns ``(normalized_config, repairs)`` where ``repairs`` records any
+    visible string->number coercions. Raises ``ValueError`` with every error
+    collected together if keys are missing, unknown, or out of range.
+    """
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(
+            "config must be a non-empty JSON object with keys: "
+            + ", ".join(LAB_REQUIRED_CONFIG_KEYS)
+        )
+    errors: list[str] = []
+    repairs: dict[str, str] = {}
+    unknown = sorted(set(raw) - set(LAB_CONFIG_KEYS))
+    if unknown:
+        errors.append(
+            f"unknown config key(s): {', '.join(unknown)} "
+            f"(valid: {', '.join(LAB_CONFIG_KEYS)})"
+        )
+    missing = [k for k in LAB_REQUIRED_CONFIG_KEYS if k not in raw or raw[k] is None]
+    if missing:
+        errors.append(
+            f"missing required config key(s): {', '.join(missing)} "
+            f"(must specify all of: {', '.join(LAB_REQUIRED_CONFIG_KEYS)})"
+        )
+
+    out: dict[str, Any] = {}
+    for key in LAB_CONFIG_KEYS:
+        if key not in raw or raw[key] is None:
+            continue
+        try:
+            val, rep = _parse_number(key, raw[key])
+        except ValueError as e:
+            errors.append(str(e))
+            continue
+        out[key] = val
+        if rep is not None:
+            repairs[key] = rep
+
+    if "lr" in out and not (0.0 < float(out["lr"]) <= 1.0):
+        errors.append(f"config.lr must be in (0, 1], got {out['lr']}")
+    for k in ("steps", "hidden", "layers", "heads", "batch"):
+        if k in out and int(out[k]) < 1:
+            errors.append(f"config.{k} must be >= 1, got {out[k]}")
+    if "seq_len" in out and int(out["seq_len"]) < 2:
+        errors.append(f"config.seq_len must be >= 2, got {out['seq_len']}")
+    if "hidden" in out and "heads" in out and int(out["heads"]) >= 1:
+        if int(out["hidden"]) % int(out["heads"]) != 0:
+            errors.append(
+                f"config.hidden ({out['hidden']}) must be divisible by config.heads ({out['heads']})"
+            )
+
+    if errors:
+        raise ValueError("; ".join(errors))
+    return out, repairs
 
 
 @dataclass
 class Budgets:
-    max_hours: float = 0.01
+    max_hours: float = 0.05
     max_tokens: int | None = None
-    max_steps: int | None = 10
+    max_steps: int | None = None
 
     def validate(self) -> None:
         if self.max_hours <= 0:
@@ -53,10 +147,8 @@ class ArtifactPack:
         if self.trainer == "tinytrain" and not self.config.get("command"):
             raise ValueError("tinytrain packs require config.command (argv list)")
         if self.trainer == "lab":
-            hidden = int(self.config.get("hidden", 32))
-            heads = int(self.config.get("heads", 1))
-            if heads < 1 or hidden % heads != 0:
-                raise ValueError("lab config: hidden must be divisible by heads")
+            normalized, _ = validate_lab_config(self.config)
+            self.config = normalized
 
     def canonical(self) -> dict[str, Any]:
         return {
@@ -98,9 +190,9 @@ class ArtifactPack:
             eval_suite_version=int(raw.get("eval_suite_version", -1)),
             parent_checkpoint=str(raw.get("parent_checkpoint", "")),
             budgets=Budgets(
-                max_hours=float(budgets.get("max_hours", 0.01)),
+                max_hours=float(budgets.get("max_hours", 0.05)),
                 max_tokens=budgets.get("max_tokens"),
-                max_steps=budgets.get("max_steps", 10),
+                max_steps=budgets.get("max_steps"),
             ),
         )
         pack.validate()

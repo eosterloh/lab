@@ -7,9 +7,10 @@ All artifacts stay in that job dir (pack, log, metrics, checkpoint).
 from __future__ import annotations
 
 import os
+import site
+import subprocess
 import sys
 from pathlib import Path
-import subprocess
 
 from lab.train.loop import BUILTIN_CORPUS
 
@@ -17,21 +18,33 @@ __all__ = ["BUILTIN_CORPUS", "repo_root", "run_train_job", "sandbox_env"]
 
 
 def repo_root() -> Path:
-    # lab/train/__init__.py → parents[2] is the import root (repo or site-packages)
     return Path(__file__).resolve().parents[2]
+
+
+def _build_pythonpath() -> str:
+    parts = [str(repo_root())]
+    existing = os.environ.get("PYTHONPATH", "")
+    if existing:
+        parts.extend(p for p in existing.split(os.pathsep) if p)
+    # Changing HOME to job_dir hides user site-packages unless kept on PYTHONPATH.
+    if not os.environ.get("VIRTUAL_ENV"):
+        try:
+            user_site = site.getusersitepackages()
+            if user_site and Path(user_site).is_dir() and user_site not in parts:
+                parts.append(user_site)
+        except Exception:
+            pass
+    return os.pathsep.join(parts)
 
 
 def sandbox_env(job_dir: Path) -> dict[str, str]:
     path = os.environ.get("PATH", "/usr/bin:/bin")
-    root = str(repo_root())
-    existing = os.environ.get("PYTHONPATH", "")
-    pythonpath = root if not existing else f"{root}{os.pathsep}{existing}"
     tmp = job_dir / "tmp"
     tmp.mkdir(parents=True, exist_ok=True)
     env = {
         "PATH": path,
         "HOME": str(job_dir),
-        "PYTHONPATH": pythonpath,
+        "PYTHONPATH": _build_pythonpath(),
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "PYTHONUNBUFFERED": "1",

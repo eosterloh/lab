@@ -5,11 +5,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 import json
-import math
 import shutil
 import subprocess
 import sys
-import time
 
 from lab.config import LabConfig
 from lab.data_cache import materialize_sources
@@ -77,31 +75,10 @@ class JobStore:
         return f"job-{n:04d}"
 
 
-def dummy_metrics(pack: ArtifactPack) -> dict[str, Any]:
-    cfg = pack.config
-    lr = float(cfg.get("lr", 2e-3))
-    steps = int(cfg.get("steps", pack.budgets.max_steps or 10))
-    val_loss = 1.25 - min(steps, 200) * 0.001
-    if lr >= 1e-3:
-        val_loss -= 0.02
-    val_loss = max(0.4, round(val_loss, 4))
-    train_loss = round(val_loss + 0.04, 4)
-    return {
-        "train_loss": train_loss,
-        "val_loss": val_loss,
-        "val_ppl": round(math.exp(val_loss), 4),
-        "steps": steps,
-        "lr": lr,
-        "tokens_seen": steps * 1024,
-        "backend": "dummy",
-    }
-
-
 class JobManager:
     def __init__(self, cfg: LabConfig) -> None:
         self.cfg = cfg
         self.store = JobStore(cfg.jobs_dir)
-        self._procs: dict[str, subprocess.Popen[str]] = {}
 
     def submit(self, pack: ArtifactPack, pack_hash: str) -> Job:
         job = Job(
@@ -119,44 +96,11 @@ class JobManager:
         log_path = job_dir / "train.log"
         job.log_path = str(log_path)
 
-        if pack.trainer == "dummy":
-            if self.cfg.dummy_job_seconds:
-                time.sleep(self.cfg.dummy_job_seconds)
-            job.metrics = dummy_metrics(pack)
-            log_path.write_text(json.dumps(job.metrics, indent=2) + "\n", encoding="utf-8")
-            (job_dir / "metrics.json").write_text(
-                json.dumps(job.metrics, indent=2, sort_keys=True), encoding="utf-8"
-            )
-            job.status = "succeeded"
-            job.ended_at = _now()
-            self.store.save(job)
-            return job
-
         if pack.trainer == "lab":
             return self._submit_lab(job, pack, job_dir, log_path)
 
         if pack.trainer == "tinytrain":
-            root = self.cfg.tinytrain_root
-            if root is None or not root.is_dir():
-                job.status = "failed"
-                job.error = "LAB_TINYTRAIN_ROOT is not set or missing"
-                job.ended_at = _now()
-                self.store.save(job)
-                return job
-            argv = list(pack.config["command"])
-            job.command = argv
-            log_f = log_path.open("w", encoding="utf-8")
-            proc = subprocess.Popen(
-                argv,
-                cwd=root,
-                stdout=log_f,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-            job.pid = proc.pid
-            self._procs[job.id] = proc
-            self.store.save(job)
-            return job
+            return self._submit_tinytrain(job, pack, job_dir, log_path)
 
         job.status = "failed"
         job.error = f"unknown trainer {pack.trainer}"
@@ -181,7 +125,7 @@ class JobManager:
             log_path.write_text(job.error + "\n", encoding="utf-8")
             self.store.save(job)
             return job
-        if any(s in {"builtin:tiny", "dummy://tinystories"} for s in sources):
+        if "builtin:tiny" in sources:
             shutil.copyfile(BUILTIN_CORPUS, job_dir / "corpus.txt")
         parent = resolve_lab_parent(pack, self.cfg)
         if parent is not None:
@@ -211,6 +155,40 @@ class JobManager:
         self.store.save(job)
         return job
 
+    def _submit_tinytrain(self, job: Job, pack: ArtifactPack, job_dir: Path, log_path: Path) -> Job:
+        root = self.cfg.tinytrain_root
+        if root is None or not root.is_dir():
+            job.status = "failed"
+            job.error = "LAB_TINYTRAIN_ROOT is not set or missing"
+            job.ended_at = _now()
+            self.store.save(job)
+            return job
+        argv = list(pack.config["command"])
+        job.command = argv
+        timeout_s = max(30.0, float(pack.budgets.max_hours) * 3600.0)
+        with log_path.open("w", encoding="utf-8") as log_f:
+            try:
+                proc = subprocess.run(
+                    argv, cwd=root, stdout=log_f, stderr=subprocess.STDOUT, text=True, timeout=timeout_s, check=False
+                )
+            except subprocess.TimeoutExpired:
+                job.status = "failed"
+                job.error = f"timeout after {timeout_s:.0f}s"
+                job.ended_at = _now()
+                self.store.save(job)
+                return job
+        job.ended_at = _now()
+        metrics_path = job_dir / "metrics.json"
+        if proc.returncode == 0:
+            job.status = "succeeded"
+            if metrics_path.is_file():
+                job.metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+        else:
+            job.status = "failed"
+            job.error = f"exit {proc.returncode}"
+        self.store.save(job)
+        return job
+
     def _publish_checkpoint(self, job: Job, job_dir: Path) -> None:
         src = job_dir / "checkpoint.pt"
         if not src.is_file():
@@ -226,40 +204,3 @@ class JobManager:
             (job_dir / "metrics.json").write_text(
                 json.dumps(job.metrics, indent=2, sort_keys=True), encoding="utf-8"
             )
-
-    def poll(self, job: Job) -> Job:
-        if job.status in {"succeeded", "failed", "cancelled"}:
-            return job
-        proc = self._procs.get(job.id)
-        if proc is None and job.pid:
-            job.status = "failed"
-            job.error = "lost child process"
-            job.ended_at = _now()
-            self.store.save(job)
-            return job
-        if proc is None:
-            return job
-        code = proc.poll()
-        if code is None:
-            return job
-        job.ended_at = _now()
-        metrics_path = self.store._dir(job.id) / "metrics.json"
-        if code == 0:
-            job.status = "succeeded"
-            if metrics_path.is_file():
-                job.metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
-        else:
-            job.status = "failed"
-            job.error = f"exit {code}"
-        self._procs.pop(job.id, None)
-        self.store.save(job)
-        return job
-
-    def cancel(self, job: Job) -> Job:
-        proc = self._procs.get(job.id)
-        if proc and proc.poll() is None:
-            proc.terminate()
-        job.status = "cancelled"
-        job.ended_at = _now()
-        self.store.save(job)
-        return job
