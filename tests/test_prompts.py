@@ -63,11 +63,11 @@ def test_observation_surfaces_real_parent_and_best_confirm_ppl() -> None:
     lines = obs.splitlines()
     assert lines[0] == "cycle=2 phase=research trial=0/1"
     assert lines[1] == "last_eval.confirm_ppl=15.25 source=frozen_holdout"
-    assert lines[2] == "subject_checkpoint=subjects/tinytrain-8m"
-    assert lines[3] == "last_checkpoint=/tmp/run/checkpoints/job-0001.pt"
-    assert lines[4] == "best_episode=run:c0001:0001 confirm_ppl=14.1"
-    assert lines[5] == "episodes (last 6):"
-    assert "lr=0.002 steps=32 hidden=32 layers=1 heads=1 seq_len=32 batch=8 :: baseline run" in lines[6]
+    assert lines[2] == "best_episode=run:c0001:0001 confirm_ppl=14.1"
+    assert lines[3] == "this run's trained configs (last 6):"
+    assert "lr=0.002 steps=32 hidden=32 layers=1 heads=1 seq_len=32 batch=8 :: baseline run" in lines[4]
+    assert lines[5] == "subject_checkpoint=subjects/tinytrain-8m"
+    assert lines[6] == "last_checkpoint=/tmp/run/checkpoints/job-0001.pt"
     assert f"data_cache=['TinyStories.txt'] default_mix={list(DEFAULT_MIX)}" in obs
     assert "research_budget: tool_calls=1/10 seconds_left=None" in obs
 

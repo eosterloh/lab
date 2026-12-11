@@ -22,43 +22,53 @@ def _train_action(hypothesis: str, config: dict, sources: list[str] | None = Non
     return f"Based on the evidence, I will test this config.\nACTION: train {json.dumps(payload)}"
 
 
-def test_missing_action_reasks_once_and_recovers_in_same_round(cfg: LabConfig) -> None:
+def test_missing_action_prefills_action_prefix_and_recovers_in_same_round(cfg: LabConfig, capsys) -> None:
     pytest.importorskip("torch")
     custom_cfg = {"lr": 0.0007, "steps": 3, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
     roles = Roles.scripted(
         thinker=[
             # Forgot ACTION line entirely
             "Looking at the baseline, lowering lr to 0.0007 should stabilize training.",
-            # Re-ask succeeds in the same round
-            f'ACTION: train {json.dumps({"hypothesis": "lr 0.001->0.0007", "config": custom_cfg})}',
+            # Continuation directly after literal `ACTION: ` prefill
+            f'train {json.dumps({"hypothesis": "lr 0.001->0.0007", "config": custom_cfg})}',
         ]
     )
     h = Harness(cfg, roles)
     result = h.run(max_cycles=1)
+    out = capsys.readouterr().out
+
     assert result["completed_cycles"] == 1
     assert len(roles.thinker.prompts) == 2
-    assert "End with exactly ONE action line" in roles.thinker.prompts[1]
+    assert roles.thinker.prefills == [None, "ACTION: "]
+    assert roles.thinker.prompts[1].endswith("Looking at the baseline, lowering lr to 0.0007 should stabilize training.\n")
+    assert "prefill (missing_action, 'ACTION: ') -> train" in out
     assert result["cycles"][0]["config"] == custom_cfg
-    # Reasoning from the first attempt is preserved in the corpus record.
+    # Reasoning + exact prompt/completion trace stored on the corpus record.
     rec = h.corpus.recent(1)[0]
     assert "lowering lr to 0.0007" in rec["reasoning"]
+    prefill_turn = next(t for t in rec["turns"] if t.get("event") == "prefill")
+    assert prefill_turn["prefill"] == "ACTION: " and prefill_turn["parsed_action"] == "train"
+    assert prefill_turn["prompt"] == roles.thinker.prompts[1] and prefill_turn["raw"].startswith("ACTION: train")
 
 
-def test_final_round_forces_train_or_done_when_thinker_requests_tool(cfg: LabConfig) -> None:
+def test_final_round_forces_train_prefill_when_thinker_requests_tool(cfg: LabConfig, capsys) -> None:
     pytest.importorskip("torch")
     cfg.max_rounds = 1
     custom_cfg = {"lr": 0.0015, "steps": 2, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
     roles = Roles.scripted(
         thinker=[
             "Let me check one more log.\nACTION: tool read train log",
-            _train_action("forced final decision lr=0.0015", custom_cfg),
+            f'forced final decision lr=0.0015", "config": {json.dumps(custom_cfg)}}}',
         ]
     )
     h = Harness(cfg, roles)
     result = h.run(max_cycles=1)
+    out = capsys.readouterr().out
+
     assert result["completed_cycles"] == 1
-    assert "Final round" in roles.thinker.prompts[0]
-    assert "tool/code closed" in roles.thinker.prompts[1]
+    assert roles.thinker.prefills == [None, 'ACTION: train {"hypothesis": "']
+    assert roles.thinker.prompts[1].endswith("Let me check one more log.\n")
+    assert 'prefill forced (final_round, \'ACTION: train {"hypothesis": "\') -> train' in out
     assert result["cycles"][0]["config"] == custom_cfg
 
 
@@ -324,21 +334,21 @@ def test_seed_corpus_script_and_cli_smoke(tmp_path: Path, monkeypatch: pytest.Mo
     assert search["total"] == 2 and len(search["hits"]) >= 1
 
 
-def test_reask_and_forced_choice_at_two_parse_errors_are_logged_and_save_cycle(cfg: LabConfig, capsys) -> None:
+def test_prefill_and_forced_train_at_two_parse_errors_are_logged_and_fallback_to_done(cfg: LabConfig, capsys) -> None:
     pytest.importorskip("torch")
     cfg.max_rounds = 12
     cfg.max_parse_errors = 4
     custom_cfg = {"lr": 0.0013, "steps": 2, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
     roles = Roles.scripted(
         thinker=[
-            # Round 1: missing ACTION + reask also misses ACTION -> consecutive_parse_errors=1
+            # Round 1: missing ACTION + prefill garbage -> consecutive_parse_errors=1
             "Rambling 1 without action.",
-            "Still rambling 1 without action.",
-            # Round 2: missing ACTION + reask misses -> consecutive_parse_errors=2 -> triggers forced train/done!
+            "still_bad_verb",
+            # Round 2: missing ACTION + prefill garbage -> consecutive_parse_errors=2 -> triggers forced train prefill!
             "Rambling 2 without action.",
-            "Still rambling 2 without action.",
-            # Forced train/done reply rescues the cycle well before round 12 and before abort at 4!
-            _train_action("rescued by forced train/done lr=0.0013", custom_cfg),
+            "still_bad_verb_2",
+            # Forced train prefill continuation rescues the cycle!
+            f'rescued by forced train prefill lr=0.0013", "config": {json.dumps(custom_cfg)}}}',
         ]
     )
     h = Harness(cfg, roles)
@@ -347,14 +357,100 @@ def test_reask_and_forced_choice_at_two_parse_errors_are_logged_and_save_cycle(c
 
     assert result["completed_cycles"] == 1
     assert result["cycles"][0]["trained"] is True and result["cycles"][0]["config"] == custom_cfg
-    assert "reask (missing_action)" in out
-    assert "forced train/done (parse_errors=2) -> train" in out
+    assert "prefill (missing_action, 'ACTION: ') -> error:unknown_action" in out
+    assert 'prefill forced (parse_errors=2, \'ACTION: train {"hypothesis": "\') -> train' in out
+    assert roles.thinker.prefills == [None, "ACTION: ", None, "ACTION: ", 'ACTION: train {"hypothesis": "']
 
     rec = h.corpus.recent(1)[0]
     events = [t.get("event") for t in rec["turns"] if t.get("event")]
-    assert "missing_action" in events and "reask" in events and "forced_choice" in events
-    forced_turn = next(t for t in rec["turns"] if t.get("event") == "forced_choice")
-    assert forced_turn["trigger"] == "parse_errors=2" and "ACTION: train" in forced_turn["raw"]
+    assert "missing_action" in events and "prefill" in events and "forced_prefill" in events
+    forced_turn = next(t for t in rec["turns"] if t.get("event") == "forced_prefill")
+    assert forced_turn["trigger"] == "parse_errors=2" and forced_turn["parsed_action"] == "train"
+
+    # Now verify fallback to ACTION: done when forced train prefill fails to parse.
+    cfg2 = LabConfig(run_dir=cfg.run_dir.parent / "run_fallback", data_cache_dir=cfg.data_cache_dir, allow_network=False)
+    roles2 = Roles.scripted(
+        thinker=[
+            "Ramble A",
+            "bad_a",
+            "Ramble B",
+            "bad_b",
+            "broken ``` not valid json",  # forced train prefill fails -> falls back to ACTION: done
+        ]
+    )
+    h2 = Harness(cfg2, roles2)
+    res2 = h2.run(max_cycles=1)
+    out2 = capsys.readouterr().out
+    assert res2["completed_cycles"] == 0 and res2["cycles"][0]["trained"] is False
+    assert "fallback ACTION: done" in out2
+    rec2 = h2.corpus.recent(1)[0]
+    assert any(t.get("event") == "forced_fallback" and t.get("parsed_action") == "done" for t in rec2["turns"])
+
+
+def test_corpus_seeds_drop_foreign_eval_and_export_thinker_sft_labels_improvement(cfg: LabConfig, tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    from scripts.export_thinker_sft import export_sft
+
+    # Inject a stale legacy record (different/missing eval suite_id) with confirm_ppl=14.0067.
+    h = Harness(cfg, Roles.scripted([]))
+    h.corpus.append(
+        {
+            "run_id": "legacy-old",
+            "cycle": 1,
+            "hypothesis": "stale lr 0.001 improved steps",
+            "reasoning": "Stale confirm_ppl 14.0067 from another eval.",
+            "config": {"lr": 0.001, "steps": 64, "hidden": 32, "layers": 1, "heads": 1, "seq_len": 32, "batch": 8},
+            "eval": {"confirm_ppl": 14.0067, "confirm_source": "frozen_holdout"},
+            "verdict": "win",
+        }
+    )
+    # Also inject a valid core v1 record from another run.
+    h.corpus.append(
+        {
+            "run_id": "other-core-v1",
+            "cycle": 1,
+            "hypothesis": "core v1 improved lr steps",
+            "reasoning": "Valid core v1 result.",
+            "config": {"lr": 0.001, "steps": 64, "hidden": 32, "layers": 1, "heads": 1, "seq_len": 32, "batch": 8},
+            "eval": {"confirm_ppl": 25.5, "confirm_source": "frozen_holdout", "suite_id": "core", "suite_version": 1},
+            "verdict": "baseline",
+        }
+    )
+
+    c1_cfg = {"lr": 0.002, "steps": 2, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
+    c2_cfg = {"lr": 0.0009, "steps": 3, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
+    roles = Roles.scripted(
+        thinker=[
+            "Check episodes.\nACTION: tool list episodes",
+            'ACTION: train {"hypothesis": "bad", "config": {"lr": "fast"}}',  # error turn (must be excluded from SFT)
+            _train_action("cycle 1 baseline", c1_cfg),
+            _train_action("cycle 2 lower lr", c2_cfg),
+        ],
+        tooler=['{"tool": "list_episodes", "args": {"n": 5}}'],
+    )
+    h2 = Harness(cfg, roles)
+    res = h2.run(max_cycles=2)
+    assert res["completed_cycles"] == 2
+
+    # Stale 14.0067 from legacy eval must NOT appear in corpus_seeds or thinker prompt; valid 25.5 core v1 does.
+    assert "14.0067" not in roles.thinker.prompts[0]
+    assert "25.5" in roles.thinker.prompts[0]
+    assert len(h2.context(2)["corpus_seeds"]) <= 360
+
+    # Export SFT JSONL: only valid action turns kept, exact {"prompt", "completion"} shape, train labeled with improved_on_parent.
+    sft_out = tmp_path / "thinker_sft.jsonl"
+    counts = export_sft([cfg.run_dir], sft_out)
+    rows = [json.loads(line) for line in sft_out.read_text(encoding="utf-8").splitlines()]
+    assert counts["exported"] == 3 and counts["train"] == 2 and counts["baseline"] == 1
+    assert [r["action"] for r in rows] == ["tool", "train", "train"]
+    for r in rows:
+        assert r["prompt"] and r["completion"] and "ACTION:" in r["completion"]
+    # Cycle 1 train has no parent -> improved_on_parent is None; cycle 2 has bool comparing against cycle 1 confirm_ppl.
+    assert rows[1]["improved_on_parent"] is None
+    c1_ppl, c2_ppl = res["cycles"][0]["confirm_ppl"], res["cycles"][1]["confirm_ppl"]
+    assert rows[2]["parent_confirm_ppl"] == c1_ppl
+    assert rows[2]["confirm_ppl"] == c2_ppl
+    assert rows[2]["improved_on_parent"] is (c2_ppl < c1_ppl)
 
 
 def test_duplicate_key_rejected_and_coder_crash_summarized_to_last_line(cfg: LabConfig) -> None:
