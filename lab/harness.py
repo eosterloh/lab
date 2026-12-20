@@ -14,7 +14,15 @@ from lab.data_cache import DEFAULT_MIX, list_cache
 from lab.evals import install_frozen_eval, run_eval
 from lab.gpu import GpuLock
 from lab.jobs import Job, JobManager
-from lab.pack import ArtifactPack, BASE_LAB_CONFIG, Budgets, PackStore, config_signature
+from lab.pack import (
+    ArtifactPack,
+    BASE_LAB_CONFIG,
+    Budgets,
+    LAB_REQUIRED_CONFIG_KEYS,
+    PackStore,
+    config_signature,
+    validate_lab_config,
+)
 from lab.promote import promote_eval
 from lab.prompts import _clip_lines, _fmt_cfg, coder_prompt, thinker_prompt, tooler_prompt
 from lab.protocol import (
@@ -38,6 +46,51 @@ _CORPUS_SEED_MAX_CHARS = 360
 _EVAL_SUITE_ID = "core"
 _EVAL_SUITE_VERSION = 1
 _LEGACY_EP_RE = re.compile(r"\b(?:vs\.?\s+|resume\s+|from\s+)?ep-\d+(?:-[a-z0-9-]+)?\b", re.IGNORECASE)
+
+_KNOB_GRID: tuple[tuple[str, tuple[int | float, ...]], ...] = (
+    ("lr", (0.0005, 0.002, 0.0003, 0.003, 0.001, 0.0008, 0.0015, 0.0002, 0.005)),
+    ("steps", (128, 96, 192, 64, 256, 48, 32)),
+    ("hidden", (64, 48, 96, 32, 128, 16)),
+    ("layers", (2, 3, 1, 4)),
+    ("seq_len", (64, 48, 128, 32, 16)),
+    ("batch", (16, 4, 32, 8)),
+)
+
+
+def suggest_untried_config(
+    base_cfg: dict[str, Any],
+    prior_configs: set[tuple[tuple[str, Any], ...]],
+) -> tuple[dict[str, Any], str, Any, Any]:
+    """Deterministically perturb one knob of base_cfg to yield a valid config not in prior_configs."""
+    anchor = {k: base_cfg.get(k, BASE_LAB_CONFIG[k]) for k in LAB_REQUIRED_CONFIG_KEYS}
+    anchor, _ = validate_lab_config(anchor)
+    for knob, values in _KNOB_GRID:
+        old = anchor[knob]
+        for val in values:
+            if val == old:
+                continue
+            cand = dict(anchor)
+            cand[knob] = val
+            if knob == "hidden" and int(val) % int(cand["heads"]) != 0:
+                continue
+            try:
+                norm, _ = validate_lab_config(cand)
+            except ValueError:
+                continue
+            if config_signature(norm) not in prior_configs:
+                return norm, knob, old, norm[knob]
+    # Exhausted single-knob grid: combine (lr, steps) deterministically.
+    for lr in _KNOB_GRID[0][1]:
+        for steps in _KNOB_GRID[1][1]:
+            cand = dict(anchor, lr=lr, steps=steps)
+            norm, _ = validate_lab_config(cand)
+            if config_signature(norm) not in prior_configs:
+                return norm, "lr", anchor["lr"], norm["lr"]
+    # Final safety net: bump steps beyond all tried values.
+    max_steps = max((dict(sig).get("steps", 64) for sig in prior_configs), default=64)
+    cand = dict(anchor, steps=int(max_steps) + 16)
+    norm, _ = validate_lab_config(cand)
+    return norm, "steps", anchor["steps"], norm["steps"]
 
 
 def _strip_legacy_ep_ids(text: str) -> str:
@@ -337,15 +390,27 @@ class Harness:
         prior_configs: set[tuple[tuple[str, Any], ...]],
         trigger: str,
     ) -> bool:
-        """Try literal train prefill, retry with open config prefill if needed, else fall back to ACTION: done."""
+        """Try literal train prefill, steer toward an untried neighbor if configs were tried, else fall back cleanly."""
         base_prompt = thinker_prompt(ctx, outcome.turns)
         cont_prompt = f"{base_prompt}{seed_reasoning}\n" if seed_reasoning else base_prompt
 
-        for prefill in (_TRAIN_PREFILL, _CONFIG_PREFILL):
+        suggestion: tuple[dict[str, Any], str, Any, Any] | None = None
+        if prior_configs:
+            suggestion = suggest_untried_config(best_cfg or parent_cfg, prior_configs)
+            cand_cfg, knob, old_val, new_val = suggestion
+            hyp = f"vary {knob} {old_val:g}->{new_val:g} from best config"
+            steered = f'ACTION: train {{"hypothesis": "{hyp}", "config": {{"{knob}": {json.dumps(new_val)}'
+            prefills = (_TRAIN_PREFILL, steered)
+            merge_base = cand_cfg
+        else:
+            prefills = (_TRAIN_PREFILL, _CONFIG_PREFILL)
+            merge_base = parent_cfg
+
+        for idx, prefill in enumerate(prefills):
             raw = self.roles.generate(
                 "thinker", cont_prompt, max_new_tokens=min(256, self.cfg.max_new_tokens), prefill=prefill
             )
-            parsed = parse_thinker_turn(raw, parent_config=parent_cfg)
+            parsed = parse_thinker_turn(raw, parent_config=merge_base if idx == 1 else parent_cfg)
 
             err_msg: str | None = None
             err_kind: str | None = None
@@ -382,6 +447,28 @@ class Harness:
             if resolved and isinstance(parsed, ThinkerAction):
                 outcome.train = self._accept_train(parsed, cycle=cycle, rnd=rnd, real_parent_cfg=real_parent_cfg, best_cfg=best_cfg)
                 return True
+
+        if suggestion is not None:
+            cand_cfg, knob, old_val, new_val = suggestion
+            hyp = f"vary {knob} {old_val:g}->{new_val:g} from best config"
+            raw_act = f"train {json.dumps({'hypothesis': hyp, 'config': cand_cfg, 'sources': list(DEFAULT_MIX)}, sort_keys=True)}"
+            fallback_action = ThinkerAction(
+                kind="train",
+                reasoning=seed_reasoning,
+                hypothesis=hyp,
+                config=cand_cfg,
+                sources=list(DEFAULT_MIX),
+                raw_action=raw_act,
+            )
+            outcome.turns.append(
+                self._thinker_turn(
+                    rnd, "", f"ACTION: {raw_act}", prompt=base_prompt, action=raw_act, parsed_action="train", event="forced_fallback", trigger=trigger
+                )
+            )
+            print(f"[c{cycle} r{rnd}] prefill forced ({trigger}) -> fallback untried config={cand_cfg}", flush=True)
+            outcome.forced_fallback = True
+            outcome.train = self._accept_train(fallback_action, cycle=cycle, rnd=rnd, real_parent_cfg=real_parent_cfg, best_cfg=best_cfg)
+            return True
 
         outcome.turns.append(
             self._thinker_turn(
@@ -796,6 +883,7 @@ class Harness:
                     "eval": ev,
                     "verdict": verdict,
                     "promoted": bool(promo.get("promoted")),
+                    "forced_fallback": res.forced_fallback,
                 }
             )
             self.completed_cycles += 1
@@ -803,6 +891,7 @@ class Harness:
                 "cycle": cycle,
                 "record_id": rec["id"],
                 "trained": True,
+                "forced_fallback": res.forced_fallback,
                 "job_id": job.id,
                 "job_status": job.status,
                 "config": dict(pack.config),
