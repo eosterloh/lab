@@ -676,3 +676,79 @@ def test_forced_prefill_recovers_looping_train_json_and_trains_cycle(cfg: LabCon
     c1 = result["cycles"][0]
     assert c1["trained"] is True and c1["config"]["lr"] == 0.0015 and c1["config"]["steps"] == 2
 
+
+def test_suggest_untried_config_yields_valid_distinct_neighbors() -> None:
+    from lab.harness import suggest_untried_config
+    from lab.pack import BASE_LAB_CONFIG, config_signature, validate_lab_config
+
+    tried = {config_signature(BASE_LAB_CONFIG)}
+    seen = []
+    for _ in range(25):
+        cand, knob, old, new = suggest_untried_config(BASE_LAB_CONFIG, tried)
+        norm, _ = validate_lab_config(cand)
+        sig = config_signature(norm)
+        assert sig not in tried
+        assert old != new and knob in norm
+        tried.add(sig)
+        seen.append(sig)
+    # Deterministic for identical inputs.
+    cand_a = suggest_untried_config(BASE_LAB_CONFIG, {config_signature(BASE_LAB_CONFIG)})
+    cand_b = suggest_untried_config(BASE_LAB_CONFIG, {config_signature(BASE_LAB_CONFIG)})
+    assert cand_a == cand_b and len(set(seen)) == 25
+
+
+def test_forced_train_fallback_steers_to_untried_configs_across_multiple_cycles(cfg: LabConfig, tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    from lab.pack import config_signature, validate_lab_config
+    from scripts.export_thinker_sft import export_sft
+
+    cfg.max_rounds = 1
+    c1_cfg = {"lr": 0.001, "steps": 2, "hidden": 16, "layers": 1, "heads": 2, "seq_len": 16, "batch": 2}
+    repeat_c1 = f'repeat baseline", "config": {json.dumps(c1_cfg)}}}'
+    roles = Roles.scripted(
+        thinker=[
+            # Cycle 1: trains baseline cleanly.
+            _train_action("cycle 1 baseline", c1_cfg),
+            # Cycle 2: asks for tool on final round -> forced attempt 1 repeats c1 -> attempt 2 (steered prefill) closes with `}}` -> trains steered untried lr!
+            "Check episodes.\nACTION: tool list episodes",
+            repeat_c1,
+            "}}",
+            # Cycle 3: asks for tool on final round -> attempt 1 repeats c1 -> attempt 2 emits garbage -> falls back to deterministic untried neighbor!
+            "Check episodes c3.\nACTION: tool list episodes",
+            repeat_c1,
+            "broken ```",
+            # Cycle 4: fails again -> falls back to YET ANOTHER distinct untried neighbor!
+            "Check episodes c4.\nACTION: tool list episodes",
+            repeat_c1,
+            "still broken ```",
+        ]
+    )
+    h = Harness(cfg, roles)
+    result = h.run(max_cycles=4)
+
+    assert result["completed_cycles"] == 4
+    assert len(result["cycles"]) == 4
+    assert all(c["trained"] is True and c["job_status"] == "succeeded" for c in result["cycles"])
+    assert result["cycles"][0]["forced_fallback"] is False
+    assert result["cycles"][1]["forced_fallback"] is False  # model completed the steered untried prefill
+    assert result["cycles"][2]["forced_fallback"] is True   # deterministic untried neighbor fallback
+    assert result["cycles"][3]["forced_fallback"] is True   # next deterministic untried neighbor fallback
+
+    sigs = [config_signature(c["config"]) for c in result["cycles"]]
+    assert len(set(sigs)) == 4
+    for c in result["cycles"]:
+        validate_lab_config(c["config"])
+
+    # Verify steered prefills explicitly named the knob change in the hypothesis + config.
+    steered_prefills = [p for p in roles.thinker.prefills if p and "vary " in p]
+    assert len(steered_prefills) == 3
+
+    # Verify corpus recorded forced_fallback=True on cycles 3 & 4 and SFT exporter skips synthetic forced_fallback turns.
+    c3_rec = h.corpus.get(result["cycles"][2]["record_id"])
+    assert c3_rec["forced_fallback"] is True
+    sft_out = tmp_path / "sft.jsonl"
+    export_sft([cfg.corpus_path], sft_out)
+    exported = [json.loads(line) for line in sft_out.read_text(encoding="utf-8").splitlines()]
+    assert all("forced_fallback" not in r["completion"] for r in exported)
+    assert len(exported) == 2  # cycle 1 train + cycle 2 model-completed steered prefill (not synthetic c3/c4 fallbacks)
+
